@@ -1,9 +1,8 @@
-﻿import os
+import os
 import io
 import re
 import sys
 import zipfile
-import base64
 from collections import defaultdict
 import streamlit as st
 
@@ -32,19 +31,31 @@ from backend.bim_agent import (
     get_ai_response,
     get_cached_sheet_records,
     get_indexed_manual_list,
-    find_referenced_server_file_paths,
+    find_referenced_server_files,
     generate_revit_shared_param_file,
     generate_revit_setup_script
 )
 from data_pipeline.hybrid_server_sync import (
     SERVER_STORAGE_PATH,
+    EXCEL_LEDGER_PATH,
     TAXONOMY_USAGE,
     TAXONOMY_METHOD,
     TAXONOMY_DISCIPLINE,
     TAXONOMY_TASK,
     scan_hybrid_server_and_update,
     load_showcase_catalog,
-    load_showcase_slides
+    load_showcase_slides,
+    load_showcase_quantities,
+)
+from data_pipeline.evidence_consistency import (
+    UNSPECIFIED_LABEL,
+    ArchiveSessionController,
+    build_evidence_comparison_report,
+    build_evidence_pdf,
+    build_evidence_zip,
+    extract_single_pdf_page_bytes_exact,
+    resolve_record_source_path,
+    select_evidence_bundle,
 )
 
 TAB1_TITLE = "산출물 아카이브"
@@ -178,27 +189,29 @@ div[data-baseweb="select"] > div:hover {
 div.stButton > button, div.stDownloadButton > button {
     border-radius: 8px !important;
     font-weight: 600 !important;
-    font-size: 13.5px !important;
-    padding: 0.5rem 1rem !important;
+    font-size: 14px !important;
+    padding: 0.65rem 1.1rem !important;
     border: 1px solid #CBD5E1 !important;
     background-color: #FFFFFF !important;
     color: #1E293B !important;
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03) !important;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
     transition: all 0.15s ease !important;
 }
 div.stButton > button:hover, div.stDownloadButton > button:hover {
     background-color: #F8FAFC !important;
-    border-color: #94A3B8 !important;
+    border-color: #64748B !important;
     color: #0F172A !important;
 }
 div.stButton > button[kind="primary"], div.stDownloadButton > button[kind="primary"] {
-    background-color: #0F172A !important;
+    background-color: #1D4ED8 !important;
     color: #FFFFFF !important;
-    border: 1px solid #0F172A !important;
+    border: 1px solid #1D4ED8 !important;
+    font-weight: 700 !important;
+    box-shadow: 0 2px 6px rgba(29, 78, 216, 0.22) !important;
 }
 div.stButton > button[kind="primary"]:hover, div.stDownloadButton > button[kind="primary"]:hover {
-    background-color: #1E293B !important;
-    border-color: #1E293B !important;
+    background-color: #1E40AF !important;
+    border-color: #1E40AF !important;
 }
 div.stButton > button[kind="primary"] *, div.stDownloadButton > button[kind="primary"] * {
     color: #FFFFFF !important;
@@ -208,37 +221,66 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
     background-color: #FFFFFF !important;
     border: 1px solid #E2E8F0 !important;
     border-radius: 12px !important;
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.02) !important;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03) !important;
 }
 
-.summary-bar {
-    background-color: #FFFFFF;
-    border: 1px solid #E2E8F0;
-    border-radius: 8px;
-    padding: 8px 16px;
+.result-dashboard-card {
+    background: linear-gradient(135deg, #0F172A 0%, #1E293B 100%);
+    border-radius: 12px;
+    padding: 22px 28px;
+    color: #FFFFFF !important;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    margin-bottom: 16px;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
 }
-.summary-label {
-    font-size: 13.5px;
-    font-weight: 700;
-    color: #334155 !important;
+.result-dashboard-title {
+    font-size: 18px;
+    font-weight: 800;
+    color: #FFFFFF !important;
+    margin-bottom: 4px;
 }
-.summary-chip {
-    display: inline-block;
-    background-color: #F8FAFC;
-    color: #0F172A !important;
-    border: 1px solid #E2E8F0;
+.result-dashboard-sub {
+    font-size: 13px;
+    color: #CBD5E1 !important;
+}
+.kpi-group {
+    display: flex;
+    gap: 14px;
+}
+.kpi-box {
+    background-color: rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 10px;
+    padding: 10px 20px;
+    text-align: center;
+    min-width: 115px;
+}
+.kpi-label {
+    font-size: 12px;
+    color: #CBD5E1 !important;
     font-weight: 600;
-    font-size: 12.5px;
-    padding: 3px 10px;
-    border-radius: 6px;
-    margin-left: 6px;
+    margin-bottom: 2px;
+}
+.kpi-value {
+    font-size: 22px;
+    color: #FFFFFF !important;
+    font-weight: 800;
 }
 
-.meta-chip-dark { background-color: #1E293B; color: #FFFFFF !important; padding: 3px 9px; border-radius: 5px; font-size: 12px; font-weight: 600; margin-right: 5px; display: inline-block; }
-.meta-chip { background-color: #F1F5F9; color: #334155 !important; border: 1px solid #E2E8F0; padding: 3px 9px; border-radius: 5px; font-size: 12px; font-weight: 600; margin-right: 5px; display: inline-block; }
+.action-card-title {
+    font-size: 15.5px;
+    font-weight: 800;
+    color: #0F172A !important;
+    margin-bottom: 4px;
+}
+.action-card-desc {
+    font-size: 13px;
+    color: #64748B !important;
+    margin-bottom: 14px;
+    min-height: 36px;
+}
 
 div[data-testid="stAlert"] {
     background-color: #F8FAFC !important;
@@ -251,135 +293,14 @@ div[data-testid="stAlert"] {
 
 
 def resolve_local_file_path(item):
-    for key in ("parent_path", "slide_pdf_path", "server_path", "distributed_path", "drive_link"):
-        p = str(item.get(key, "")).strip()
-        if not p:
-            continue
-        if os.path.exists(p) and os.path.isfile(p):
-            return p
-    return ""
+    return resolve_record_source_path(item)
 
 
 def extract_single_pdf_page_bytes(pdf_path, page_num=1):
-    """
-    [실시간 메모리 장표 추출 (On-Demand In-Memory Slicing)]
-    사내 서버에 수백 개의 낱장 PDF 파일을 물리적으로 저장하지 않고,
-    사용자가 열람하거나 다운로드하는 순간 해당 페이지(page_num) 1장만 메모리(io.BytesIO)로 즉시 추출합니다.
-    """
     try:
-        import pypdf
-        reader = pypdf.PdfReader(pdf_path)
-        total_p = len(reader.pages)
-        idx = max(0, min(int(page_num) - 1, total_p - 1))
-        writer = pypdf.PdfWriter()
-        writer.add_page(reader.pages[idx])
-        buf = io.BytesIO()
-        writer.write(buf)
-        return buf.getvalue()
+        return extract_single_pdf_page_bytes_exact(pdf_path, page_num=page_num)
     except Exception:
-        try:
-            with open(pdf_path, "rb") as f:
-                return f.read()
-        except Exception:
-            return b""
-
-
-def render_pdf_bytes_iframe(pdf_bytes, page_num=1, height=780):
-    b64_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
-    iframe_html = (
-        '<iframe src="data:application/pdf;base64,{0}#page={1}&toolbar=1&navpanes=0&view=FitH" '
-        'width="100%" height="{2}px" style="border: 1px solid #E2E8F0; border-radius: 8px; background: #FFFFFF;"></iframe>'
-    ).format(b64_pdf, page_num, height)
-    st.markdown(iframe_html, unsafe_allow_html=True)
-
-
-def render_visual_media_viewer(item, target_page=1, is_slide_mode=False):
-    fname = item.get("file_name", item.get("parent_file", "샘플자료"))
-    proj_name = item.get("project_name", "사내 수행 프로젝트")
-    slide_title = item.get("slide_title", "")
-    page_num = item.get("page_num", target_page)
-    ext_low = os.path.splitext(fname)[1].lower()
-    local_path = resolve_local_file_path(item)
-
-    head_col1, head_col2 = st.columns([2.7, 1.0])
-    with head_col1:
-        title_display = "{0} ({1}p · {2})".format(fname, page_num, slide_title) if slide_title else fname
-        st.markdown("##### {0}".format(title_display))
-        st.markdown(
-            "<span class='meta-chip-dark'>{0}</span>"
-            "<span class='meta-chip'>용도: {1}</span>"
-            "<span class='meta-chip'>공법: {2}</span>"
-            "<span class='meta-chip'>공종: {3}</span>"
-            "<span class='meta-chip'>업무: {4}</span>".format(
-                proj_name,
-                ", ".join(item.get("usages", [item.get("usage", "일반")])),
-                ", ".join(item.get("methods", [item.get("method_type", "일반")])),
-                ", ".join(item.get("disciplines", [item.get("discipline", "RC")])),
-                ", ".join(item.get("tasks", [item.get("task_type", "설계검토")]))
-            ),
-            unsafe_allow_html=True
-        )
-
-    if not local_path:
-        st.warning("사내 서버에서 원본 파일 경로를 찾을 수 없습니다: {0}".format(item.get("server_path", "")))
-        return
-
-    if ext_low in {".mp4", ".webm", ".mov", ".avi"}:
-        with head_col2:
-            with open(local_path, "rb") as f_v:
-                st.download_button("영상 원본 다운로드", data=f_v, file_name=fname, use_container_width=True)
-        st.video(local_path)
-        return
-
-    # 개별 장표 모드이고 PDF인 경우 해당 1페이지만 메모리에서 실시간 추출하여 고속 렌더링
-    if ext_low == ".pdf" and is_slide_mode:
-        display_bytes = extract_single_pdf_page_bytes(local_path, page_num=page_num)
-        dl_name = "{0}_{1:02d}p.pdf".format(os.path.splitext(fname)[0], page_num)
-    else:
-        with open(local_path, "rb") as f_dl:
-            display_bytes = f_dl.read()
-        dl_name = os.path.basename(local_path)
-
-    with head_col2:
-        st.download_button(
-            label="현재 장표/파일 다운로드",
-            data=display_bytes,
-            file_name=dl_name,
-            key="dl_btn_{0}_{1}_{2}".format(fname, page_num, is_slide_mode),
-            use_container_width=True
-        )
-
-    st.write("")
-    if ext_low in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
-        st.image(display_bytes, caption=fname, use_container_width=True)
-    elif ext_low == ".pdf":
-        # 실시간 1페이지 추출 시에는 추출된 파일의 1페이지가 곧 해당 장표임
-        render_pdf_bytes_iframe(display_bytes, page_num=1 if is_slide_mode else target_page, height=760)
-    elif ext_low in {".xlsx", ".xls", ".csv"}:
-        try:
-            import openpyxl
-            if ext_low == ".csv":
-                import csv as py_csv
-                text_data = display_bytes.decode("utf-8-sig", errors="replace").splitlines()
-                reader = list(py_csv.reader(text_data))
-                if reader:
-                    st.dataframe(reader[:250], use_container_width=True, height=620)
-            else:
-                wb = openpyxl.load_workbook(io.BytesIO(display_bytes), data_only=True)
-                sheet_tabs = st.tabs(wb.sheetnames)
-                for s_tab, s_name in zip(sheet_tabs, wb.sheetnames):
-                    with s_tab:
-                        ws = wb[s_name]
-                        rows_data = []
-                        for r in ws.iter_rows(values_only=True):
-                            if any(cell is not None for cell in r):
-                                rows_data.append(["" if c is None else str(c) for c in r])
-                        if rows_data:
-                            st.dataframe(rows_data[:250], use_container_width=True, height=580)
-        except Exception as e:
-            st.warning("엑셀 표 미리보기 오류: {0}".format(e))
-    else:
-        st.info("전용 소프트웨어 원본 파일({0})입니다. 우측 상단 다운로드 버튼을 눌러 활용하세요.".format(ext_low))
+        return b""
 
 
 def match_multi_categories(item_list_field, selected_list):
@@ -389,77 +310,62 @@ def match_multi_categories(item_list_field, selected_list):
     return any(sel in item_set for sel in selected_list)
 
 
-def build_multi_project_merged_pdf(proj_slides_map, max_slides_per_project=8):
-    """원본 PDF에서 조건에 맞는 페이지 번호들만 실시간 메모리 추출하여 1개의 브리핑북 PDF로 병합합니다."""
-    import pypdf
-    merger = pypdf.PdfWriter()
-    total_added = 0
-    reader_cache = {}
-
-    for proj_name, s_list in proj_slides_map.items():
-        cnt = 0
-        for s in s_list:
-            if cnt >= max_slides_per_project:
-                break
-            sp = resolve_local_file_path(s)
-            p_num = int(s.get("page_num", 1))
-            if sp and sp.lower().endswith(".pdf") and os.path.exists(sp):
-                try:
-                    if sp not in reader_cache:
-                        reader_cache[sp] = pypdf.PdfReader(sp)
-                    reader = reader_cache[sp]
-                    idx = max(0, min(p_num - 1, len(reader.pages) - 1))
-                    merger.add_page(reader.pages[idx])
-                    cnt += 1
-                    total_added += 1
-                except Exception:
-                    continue
-    if total_added == 0:
-        return None, 0
-    out_buf = io.BytesIO()
-    merger.write(out_buf)
-    return out_buf.getvalue(), total_added
+def sort_by_arch_priority(items_or_slides, sel_discs):
+    """
+    사용자가 '토목/가시설'을 명시적으로 선택한 경우가 아니라면,
+    단위세대·주동·기준층·골조·단열 등 건축 장표 및 파일을 최상단에 우선 정렬합니다.
+    """
+    if sel_discs and "토목/가시설" in sel_discs and len(sel_discs) == 1:
+        return items_or_slides
+    return sorted(
+        items_or_slides,
+        key=lambda x: (x.get("arch_priority", 0), -x.get("page_num", 1)),
+        reverse=True
+    )
 
 
-def build_multi_project_structured_zip(proj_files_map, proj_slides_map, summary_md_text=""):
-    zip_buf = io.BytesIO()
-    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        if summary_md_text:
-            zf.writestr("00_프로젝트별_산출물_AI비교분석.md", summary_md_text.encode("utf-8-sig"))
-
-        merged_pdf_bytes, slide_cnt = build_multi_project_merged_pdf(proj_slides_map, max_slides_per_project=8)
-        if merged_pdf_bytes:
-            zf.writestr("01_핵심장표_통합발췌본({0}장).pdf".format(slide_cnt), merged_pdf_bytes)
-
-        for proj_name, f_list in proj_files_map.items():
-            safe_proj = re.sub(r'[\\/:*?"<>|]', '_', proj_name)
-            for it in f_list[:15]:
-                lp = resolve_local_file_path(it)
-                if lp and os.path.exists(lp):
-                    try:
-                        zf.write(lp, arcname="{0}/원본파일/{1}".format(safe_proj, it["file_name"]))
-                    except Exception:
-                        pass
-
-        for proj_name, s_list in proj_slides_map.items():
-            safe_proj = re.sub(r'[\\/:*?"<>|]', '_', proj_name)
-            for s in s_list[:10]:
-                sp = resolve_local_file_path(s)
-                p_num = int(s.get("page_num", 1))
-                p_fname = os.path.splitext(s.get("parent_file", "slide"))[0]
-                if sp and sp.lower().endswith(".pdf") and os.path.exists(sp):
-                    single_bytes = extract_single_pdf_page_bytes(sp, page_num=p_num)
-                    if single_bytes:
-                        zf.writestr(
-                            "{0}/발췌장표/{1}_{2:02d}p.pdf".format(safe_proj, p_fname, p_num),
-                            single_bytes
-                        )
-    return zip_buf.getvalue()
+def build_multi_project_merged_pdf(proj_slides_map, max_slides_per_project=None):
+    fake_slides = []
+    projects = sorted(list(proj_slides_map.keys()))
+    trimmed_map = {}
+    for proj_name in projects:
+        s_list = proj_slides_map.get(proj_name, [])
+        chosen = s_list[:max_slides_per_project] if max_slides_per_project is not None else list(s_list)
+        trimmed_map[proj_name] = chosen
+        fake_slides.extend(chosen)
+    bundle = {
+        "is_empty": len(fake_slides) == 0,
+        "projects": projects,
+        "proj_slides_map": trimmed_map,
+        "slides": fake_slides,
+    }
+    pdf_bytes, manifest = build_evidence_pdf(bundle)
+    return pdf_bytes, len(manifest)
 
 
-# ==============================================================================
-# [상단 헤더 영역]
-# ==============================================================================
+def build_multi_project_structured_zip(proj_files_map, proj_slides_map, summary_md_text="", proj_quantities_map=None):
+    proj_quantities_map = proj_quantities_map or {}
+    projects = sorted(list(set(list(proj_files_map.keys()) + list(proj_slides_map.keys()) + list(proj_quantities_map.keys()))))
+    slides = [s for p in projects for s in proj_slides_map.get(p, [])]
+    quantities = [q for p in projects for q in proj_quantities_map.get(p, [])]
+    source_files = [f for p in projects for f in proj_files_map.get(p, [])]
+    bundle = {
+        "selection_sig": "",
+        "selection_hash": "legacy",
+        "filters": {},
+        "is_empty": (len(slides) == 0 and len(quantities) == 0 and len(source_files) == 0),
+        "projects": projects,
+        "slides": slides,
+        "quantities": quantities,
+        "source_files": source_files,
+        "proj_slides_map": dict(proj_slides_map),
+        "proj_quantities_map": dict(proj_quantities_map),
+        "proj_files_map": dict(proj_files_map),
+    }
+    zip_bytes, _ = build_evidence_zip(bundle, comparison_md=summary_md_text)
+    return zip_bytes or b""
+
+
 st.markdown("""
 <div class="modern-header">
     <div>
@@ -470,15 +376,12 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-# ==============================================================================
-# [좌측 사이드바: BF 파일 분석 & 동기화]
-# ==============================================================================
 with st.sidebar:
     st.markdown("#### 사내 서버 동기화 제어")
-    st.caption("연결 경로: {0}".format(SERVER_STORAGE_PATH))
+    st.caption("연결 경로:\n{0}".format(SERVER_STORAGE_PATH))
 
     if st.button("BF 파일 분석 & 동기화", use_container_width=True, type="primary"):
-        with st.spinner("사내 서버(99_bf_archive) 분석, 산출물 배포 및 벡터 DB·관리대장 갱신 중..."):
+        with st.spinner("99_bf_archive 전체 페이지 분석, 01_프로젝트_산출물 배포, Vector DB 및 관리대장 갱신 중..."):
             items, slides, _ = scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True)
             get_cached_sheet_records(force_refresh=True)
         st.success("동기화 완료: 산출물 {0}건 / 장표 {1}장".format(len(items), len(slides)))
@@ -489,9 +392,18 @@ with st.sidebar:
         except Exception:
             pass
 
-# ==============================================================================
-# [3대 핵심 카테고리 탭]
-# ==============================================================================
+    if os.path.exists(EXCEL_LEDGER_PATH):
+        try:
+            with open(EXCEL_LEDGER_PATH, "rb") as f_xl:
+                st.download_button(
+                    "통합관리대장(.xlsx) 다운로드",
+                    data=f_xl.read(),
+                    file_name="BF_파일및벡터DB_관리대장.xlsx",
+                    use_container_width=True
+                )
+        except Exception:
+            pass
+
 tab_archive, tab_qa, tab_revit = st.tabs([
     TAB1_TITLE,
     TAB2_TITLE,
@@ -502,202 +414,240 @@ tab_archive, tab_qa, tab_revit = st.tabs([
 # 1. 산출물 아카이브
 # ==============================================================================
 with tab_archive:
-    with st.container(border=True):
-        fc1, fc2, fc3, fc4, fc5 = st.columns([1.2, 1.1, 1.2, 1.2, 1.15])
-        with fc1:
-            sel_usages = st.multiselect("① 용도 선택", list(TAXONOMY_USAGE.keys()), placeholder="데이터센터, 공동주택 등")
-        with fc2:
-            sel_methods = st.multiselect("② 공법 선택", list(TAXONOMY_METHOD.keys()), placeholder="탑다운, 순타, PC, 모듈")
-        with fc3:
-            sel_discs = st.multiselect("③ 공종 선택", list(TAXONOMY_DISCIPLINE.keys()), placeholder="RC, 철골, 단열, 방수 등")
-        with fc4:
-            sel_tasks = st.multiselect("④ 업무 선택", list(TAXONOMY_TASK.keys()), placeholder="설계검토, 수량, 공정시뮬레이션")
-        with fc5:
-            view_mode = st.radio("열람 기준", ["개별 장표(슬라이드)", "원본 파일(엑셀·영상·문서)"], index=0)
-
     all_slides = load_showcase_slides()
     all_items = load_showcase_catalog()
+    all_quantities = load_showcase_quantities()
 
-    matched_slides = [
-        s for s in all_slides
-        if match_multi_categories(s.get("usages"), sel_usages)
-        and match_multi_categories(s.get("methods"), sel_methods)
-        and match_multi_categories(s.get("disciplines"), sel_discs)
-        and match_multi_categories(s.get("tasks"), sel_tasks)
-    ]
-
-    matched_files = [
-        it for it in all_items
-        if match_multi_categories(it.get("usages"), sel_usages)
-        and match_multi_categories(it.get("methods"), sel_methods)
-        and match_multi_categories(it.get("disciplines"), sel_discs)
-        and match_multi_categories(it.get("tasks"), sel_tasks)
-    ]
-
-    proj_files_map = defaultdict(list)
-    for it in matched_files:
-        proj_files_map[it.get("project_name") or "사내 수행 프로젝트"].append(it)
-
-    proj_slides_map = defaultdict(list)
-    for s in matched_slides:
-        proj_slides_map[s.get("project_name") or "사내 수행 프로젝트"].append(s)
-
-    all_matched_projects = sorted(list(set(list(proj_files_map.keys()) + list(proj_slides_map.keys()))))
-
-    bar_left, bar_btn1, bar_btn2, bar_btn3 = st.columns([1.85, 1.05, 1.05, 1.05])
-    with bar_left:
-        st.markdown(
-            "<div class='summary-bar'>"
-            "<span class='summary-label'>조회된 사내 산출물</span>"
-            "<div>"
-            "<span class='summary-chip'>프로젝트 {0}개</span>"
-            "<span class='summary-chip'>장표 {1}장</span>"
-            "<span class='summary-chip'>파일 {2}건</span>"
-            "</div>"
-            "</div>".format(len(all_matched_projects), len(matched_slides), len(matched_files)),
-            unsafe_allow_html=True
+    available_projects = sorted(
+        list(
+            {
+                r.get("project_name")
+                for r in (all_slides + all_quantities)
+                if r.get("project_name")
+            }
+            | {
+                it.get("project_name")
+                for it in all_items
+                if it.get("project_name") and (it.get("slide_count", 0) > 0 or it.get("quantity_row_count", 0) > 0)
+            }
         )
-    with bar_btn1:
-        merged_pdf_data, merged_cnt = build_multi_project_merged_pdf(proj_slides_map, max_slides_per_project=8)
-        if merged_pdf_data:
-            st.download_button(
-                label="발췌 장표 PDF 다운로드 ({0}장)".format(merged_cnt),
-                data=merged_pdf_data,
-                file_name="비아이엠팩토리_산출물_발췌장표.pdf",
-                mime="application/pdf",
-                use_container_width=True,
-                type="primary"
+    )
+
+    with st.container(border=True):
+        st.markdown("##### STEP 1. 영업·실무 맞춤형 산출물 조건 선택")
+        st.caption("현장·용도·공법·공종·업무를 선택하면 대외 제시 가능한 자사 근거(장표·수량 행)만 집계되며, PDF·비교 리포트·ZIP이 동일한 선택 범위를 따릅니다.")
+        sel_projects = st.multiselect(
+            "① 현장(프로젝트) 선택",
+            available_projects,
+            key="arch_sel_projects",
+            placeholder="전체 수행 현장 (특정 현장 A/B 단독 또는 복수 선택 가능)",
+        )
+        fc1, fc2, fc3, fc4 = st.columns(4)
+        with fc1:
+            sel_usages = st.multiselect("② 용도 선택", list(TAXONOMY_USAGE.keys()), key="arch_sel_usages", placeholder="전체 용도 (데이터센터, 공동주택 등)")
+        with fc2:
+            sel_methods = st.multiselect("③ 공법 선택", list(TAXONOMY_METHOD.keys()), key="arch_sel_methods", placeholder="전체 공법 (탑다운, 순타, PC 등)")
+        with fc3:
+            sel_discs = st.multiselect("④ 공종 선택", list(TAXONOMY_DISCIPLINE.keys()), key="arch_sel_discs", placeholder="전체 공종 (RC, 철골, 단열 등)")
+        with fc4:
+            sel_tasks = st.multiselect("⑤ 업무 선택", list(TAXONOMY_TASK.keys()), key="arch_sel_tasks", placeholder="전체 업무 (설계검토, 수량 등)")
+
+    bundle = select_evidence_bundle(
+        catalog_items=all_items,
+        slides=all_slides,
+        quantities=all_quantities,
+        sel_projects=sel_projects,
+        sel_usages=sel_usages,
+        sel_methods=sel_methods,
+        sel_discs=sel_discs,
+        sel_tasks=sel_tasks,
+    )
+
+    # 현장·필터 전환 또는 빈 결과 시 이전 비교 리포트·세션 상태 즉시 무효화
+    session_ctrl = ArchiveSessionController(st.session_state)
+    session_ctrl.sync_selection(bundle)
+    active_comparison_md = session_ctrl.get_active_comparison_report(bundle)
+
+    matched_slides = bundle["slides"]
+    matched_quantities = bundle["quantities"]
+    matched_files = bundle["source_files"]
+    all_matched_projects = bundle["projects"]
+    sel_hash = bundle["selection_hash"]
+
+    active_filter_tags = sel_projects + sel_usages + sel_methods + sel_discs + sel_tasks
+    filter_desc_str = " · ".join(active_filter_tags) if active_filter_tags else "전체 사내 프로젝트 산출물 기준"
+
+    st.markdown(
+        """
+        <div class="result-dashboard-card">
+            <div>
+                <div class="result-dashboard-title">조회된 사내 산출물 현황</div>
+                <div class="result-dashboard-sub">적용된 필터 조건: {0}</div>
+            </div>
+            <div class="kpi-group">
+                <div class="kpi-box">
+                    <div class="kpi-label">수행 프로젝트</div>
+                    <div class="kpi-value">{1}개</div>
+                </div>
+                <div class="kpi-box">
+                    <div class="kpi-label">채택 장표</div>
+                    <div class="kpi-value">{2}장</div>
+                </div>
+                <div class="kpi-box">
+                    <div class="kpi-label">채택 수량 행</div>
+                    <div class="kpi-value">{3}행</div>
+                </div>
+                <div class="kpi-box">
+                    <div class="kpi-label">원본 산출물 파일</div>
+                    <div class="kpi-value">{4}건</div>
+                </div>
+            </div>
+        </div>
+        """.format(filter_desc_str, len(all_matched_projects), len(matched_slides), len(matched_quantities), len(matched_files)),
+        unsafe_allow_html=True
+    )
+
+    card_col1, card_col2, card_col3 = st.columns(3)
+
+    with card_col1:
+        with st.container(border=True):
+            st.markdown("<div class='action-card-title'>1. 발췌 장표 PDF 브리핑북</div>", unsafe_allow_html=True)
+            st.markdown(
+                "<div class='action-card-desc'>선택 조건에 부합하는 채택 PDF 장표만 원본 경로와 페이지 기준으로 추출·병합한 영업용 단일 PDF입니다.</div>",
+                unsafe_allow_html=True
             )
-    with bar_btn2:
-        if matched_files or matched_slides:
-            zip_pkg_data = build_multi_project_structured_zip(
-                proj_files_map,
-                proj_slides_map,
-                summary_md_text=st.session_state.get("multi_proj_summary_md", "")
-            )
-            st.download_button(
-                label="프로젝트별 통합 ZIP 다운로드",
-                data=zip_pkg_data,
-                file_name="비아이엠팩토리_산출물_통합패키지.zip",
-                mime="application/zip",
-                use_container_width=True
-            )
-    with bar_btn3:
-        if st.button("AI 프로젝트 통합 비교·분석", use_container_width=True):
-            if not all_matched_projects:
-                st.warning("비교 분석할 사내 산출물 프로젝트가 없습니다.")
+            merged_pdf_data, pdf_manifest = build_evidence_pdf(bundle)
+            if merged_pdf_data and not bundle["is_empty"]:
+                st.download_button(
+                    label="발췌 장표 PDF 다운로드 ({0}장)".format(len(pdf_manifest)),
+                    data=merged_pdf_data,
+                    file_name="비아이엠팩토리_산출물_발췌장표_{0}.pdf".format(sel_hash),
+                    mime="application/pdf",
+                    key="dl_pdf_{0}".format(sel_hash),
+                    use_container_width=True,
+                    type="primary"
+                )
             else:
-                proj_context_lines = []
-                for p_name in all_matched_projects:
-                    p_files = proj_files_map.get(p_name, [])
-                    p_slides = proj_slides_map.get(p_name, [])
-                    f_names = [f["file_name"] for f in p_files[:8]]
-                    s_previews = [
-                        "({0}p) {1}: {2}".format(s["page_num"], s["slide_title"], s["slide_text"][:160])
-                        for s in p_slides[:5]
-                    ]
-                    proj_context_lines.append(
-                        "■ 사내 프로젝트명: {0}\n- 산출물 파일: {1}\n- 주요 장표 내용:\n  {2}".format(
-                            p_name, ", ".join(f_names), "\n  ".join(s_previews)
-                        )
-                    )
-                synth_q = (
-                    "발주처 지침서가 아닌 당사(비아이엠팩토리)가 실제 수행한 아래 {0}개 프로젝트({1})의 사내 산출물 자료를 바탕으로, "
-                    "프로젝트별 주요 설계검토/간섭사례, 적용 공법·공종 특징, 산출물 구성을 영업 브리핑용으로 비교·분석해줘.\n\n{2}"
-                ).format(len(all_matched_projects), ", ".join(all_matched_projects), "\n\n".join(proj_context_lines))
-                with st.spinner("발췌된 사내 프로젝트 산출물들을 AI가 통합 비교·분석하고 있습니다..."):
-                    ai_comp_ans = get_ai_response(synth_q, channel="Web_Archive_Compare")
-                    st.session_state["multi_proj_summary_md"] = ai_comp_ans
+                st.button("추출 가능한 PDF 장표 없음", key="no_pdf_{0}".format(sel_hash), disabled=True, use_container_width=True)
 
-    if st.session_state.get("multi_proj_summary_md"):
-        with st.expander("AI 다중 프로젝트 산출물 비교·분석 리포트 보기", expanded=True):
-            st.markdown(st.session_state["multi_proj_summary_md"])
-
-    if view_mode.startswith("개별 장표"):
-        if not matched_slides:
-            st.info(
-                "선택하신 조건에 해당하는 사내 산출물 장표가 없습니다. "
-                "(발주처 지침서 및 가이드북은 자동 제외되었으며, 좌측 사이드바에서 'BF 파일 분석 & 동기화'를 실행하면 최신 기준이 반영됩니다.)"
+    with card_col2:
+        with st.container(border=True):
+            st.markdown("<div class='action-card-title'>2. 프로젝트별 통합 패키지 (ZIP)</div>", unsafe_allow_html=True)
+            st.markdown(
+                "<div class='action-card-desc'>현재 선택된 채택 근거의 원본 파일, 발췌 장표, 수량표, 비교 리포트를 현장별 폴더로 묶어 다운로드합니다.</div>",
+                unsafe_allow_html=True
             )
-        else:
-            col_nav, col_stage = st.columns([1.05, 2.55])
-            with col_nav:
-                with st.container(border=True):
-                    st.markdown("##### 1) 프로젝트 필터")
-                    proj_options = ["전체 프로젝트 ({0}장)".format(len(matched_slides))] + [
-                        "{0} ({1}장)".format(p, len(proj_slides_map[p])) for p in sorted(proj_slides_map.keys())
-                    ]
-                    sel_proj_label = st.selectbox("프로젝트 선택", proj_options, label_visibility="collapsed")
+            if not bundle["is_empty"]:
+                zip_pkg_data, _ = build_evidence_zip(bundle, comparison_md=active_comparison_md)
+                st.download_button(
+                    label="프로젝트별 통합 ZIP 다운로드 ({0}건)".format(len(matched_files)),
+                    data=zip_pkg_data,
+                    file_name="비아이엠팩토리_산출물_통합패키지_{0}.zip".format(sel_hash),
+                    mime="application/zip",
+                    key="dl_zip_{0}".format(sel_hash),
+                    use_container_width=True,
+                    type="primary"
+                )
+            else:
+                st.button("다운로드할 산출물 없음", key="no_zip_{0}".format(sel_hash), disabled=True, use_container_width=True)
 
-                    if sel_proj_label.startswith("전체 프로젝트"):
-                        active_slides = matched_slides
-                    else:
-                        chosen_p_name = sel_proj_label.rsplit(" (", 1)[0]
-                        active_slides = proj_slides_map[chosen_p_name]
+    with card_col3:
+        with st.container(border=True):
+            st.markdown("<div class='action-card-title'>3. 프로젝트 근거 비교·분석 리포트</div>", unsafe_allow_html=True)
+            st.markdown(
+                "<div class='action-card-desc'>현재 선택된 현장·필터의 채택 장표와 수량 행만 인용하여 원본 위치(페이지·시트·셀)까지 추적 가능한 비교 리포트를 생성합니다.</div>",
+                unsafe_allow_html=True
+            )
+            if st.button("AI 프로젝트 통합 비교·분석 결과보기", key="btn_generate_comparison", use_container_width=True, type="primary"):
+                if bundle["is_empty"]:
+                    session_ctrl.clear_comparison()
+                    st.warning("선택 조건에 해당하는 대외 제시 가능 자사 산출물 근거가 없습니다.")
+                else:
+                    report_md = build_evidence_comparison_report(bundle)
+                    session_ctrl.set_comparison_report(bundle, report_md)
+                    st.rerun()
 
-                    st.markdown("##### 2) 산출물 장표 선택")
-                    slide_labels = [
-                        "[{0}p] {1} ({2})".format(s["page_num"], s["slide_title"][:24], s.get("project_name", "")[:10])
-                        for s in active_slides
-                    ]
-                    chosen_s_idx = st.radio(
-                        "장표 목록",
-                        range(len(active_slides)),
-                        format_func=lambda i: slide_labels[i],
-                        label_visibility="collapsed"
-                    )
-                    cur_slide = active_slides[chosen_s_idx]
+    if active_comparison_md and not bundle["is_empty"]:
+        with st.container(border=True):
+            r_head1, r_head2 = st.columns([3.0, 1.0])
+            with r_head1:
+                st.markdown("#### 프로젝트 산출물 근거 비교·분석 리포트")
+            with r_head2:
+                st.download_button(
+                    label="비교·분석 리포트(.md) 다운로드",
+                    data=active_comparison_md.encode("utf-8-sig"),
+                    file_name="비아이엠팩토리_산출물_근거비교리포트_{0}.md".format(sel_hash),
+                    mime="text/markdown",
+                    key="dl_comp_md_{0}".format(sel_hash),
+                    use_container_width=True
+                )
+            st.markdown("---")
+            st.markdown(active_comparison_md)
 
-            with col_stage:
-                with st.container(border=True):
-                    render_visual_media_viewer(cur_slide, target_page=cur_slide.get("page_num", 1), is_slide_mode=True)
-
+    if bundle["is_empty"]:
+        st.info("현재 선택한 현장·필터 조건에 해당하는 대외 제시 가능 자사 근거가 없습니다.")
     else:
-        if not matched_files:
-            st.info("선택하신 필터 조건에 해당하는 사내 산출물 원본 파일이 없습니다.")
-        else:
-            col_nav, col_stage = st.columns([1.05, 2.55])
-            with col_nav:
-                with st.container(border=True):
-                    st.markdown("##### 1) 프로젝트 필터")
-                    f_proj_options = ["전체 프로젝트 ({0}건)".format(len(matched_files))] + [
-                        "{0} ({1}건)".format(p, len(proj_files_map[p])) for p in sorted(proj_files_map.keys())
-                    ]
-                    sel_f_proj = st.selectbox("파일 프로젝트 선택", f_proj_options, label_visibility="collapsed")
+        if matched_slides:
+            with st.expander("채택 장표 원본 추적 목록 ({0}장)".format(len(matched_slides)), expanded=False):
+                slide_rows = []
+                for s in matched_slides:
+                    slide_rows.append({
+                        "근거ID": s.get("evidence_id", ""),
+                        "현장": s.get("project_name", ""),
+                        "동": s.get("building", UNSPECIFIED_LABEL),
+                        "층": s.get("floor", UNSPECIFIED_LABEL),
+                        "세대타입": s.get("unit_type", UNSPECIFIED_LABEL),
+                        "업무": ", ".join(s.get("tasks") or []),
+                        "공종": ", ".join(s.get("disciplines") or []),
+                        "원본문서": s.get("parent_file", ""),
+                        "개정정보": s.get("document_revision", UNSPECIFIED_LABEL),
+                        "원본위치": s.get("source_location") or "p.{0}".format(s.get("page_num", 1)),
+                        "장표 제목": s.get("slide_title", ""),
+                    })
+                st.dataframe(slide_rows, use_container_width=True, hide_index=True)
 
-                    if sel_f_proj.startswith("전체 프로젝트"):
-                        active_files = matched_files
-                    else:
-                        chosen_fp_name = sel_f_proj.rsplit(" (", 1)[0]
-                        active_files = proj_files_map[chosen_fp_name]
+        if matched_quantities:
+            with st.expander("채택 수량 행 원본 추적 목록 ({0}행)".format(len(matched_quantities)), expanded=False):
+                qty_rows = []
+                for q in matched_quantities:
+                    qty_rows.append({
+                        "근거ID": q.get("evidence_id", ""),
+                        "현장": q.get("project_name", ""),
+                        "동": q.get("building", UNSPECIFIED_LABEL),
+                        "층": q.get("floor", UNSPECIFIED_LABEL),
+                        "세대타입": q.get("unit_type", UNSPECIFIED_LABEL),
+                        "업무": ", ".join(q.get("tasks") or []),
+                        "공종": ", ".join(q.get("disciplines") or []),
+                        "원본문서": q.get("parent_file", ""),
+                        "개정정보": q.get("document_revision", UNSPECIFIED_LABEL),
+                        "시트·셀범위": q.get("source_location", ""),
+                        "값셀": q.get("value_cell", ""),
+                        "부위/품명": q.get("item_name", ""),
+                        "규격": q.get("spec", UNSPECIFIED_LABEL),
+                        "기준수량": q.get("baseline_value", ""),
+                        "BIM수량": q.get("quantity_value", ""),
+                        "단위": q.get("unit", UNSPECIFIED_LABEL),
+                    })
+                st.dataframe(qty_rows, use_container_width=True, hide_index=True)
 
-                    st.markdown("##### 2) 산출물 원본 파일 선택")
-                    f_labels = [
-                        "[{0}] {1}".format(it.get("media_type", "")[:6], it["file_name"])
-                        for it in active_files
-                    ]
-                    chosen_f_idx = st.radio(
-                        "파일 목록",
-                        range(len(active_files)),
-                        format_func=lambda i: f_labels[i],
-                        label_visibility="collapsed"
-                    )
-                    sel_f = active_files[chosen_f_idx]
-                    page_jump = 1
-                    if sel_f.get("file_name", "").lower().endswith(".pdf") and sel_f.get("slide_count", 0) > 1:
-                        page_jump = st.number_input(
-                            "이동할 페이지 번호",
-                            min_value=1,
-                            max_value=max(1, sel_f.get("slide_count", 50)),
-                            value=1
-                        )
-
-            with col_stage:
-                with st.container(border=True):
-                    render_visual_media_viewer(sel_f, target_page=page_jump, is_slide_mode=False)
+        if matched_files:
+            with st.expander("조회된 산출물 원본 파일 목록 ({0}개 프로젝트 · 총 {1}건)".format(len(all_matched_projects), len(matched_files)), expanded=False):
+                summary_table = []
+                for it in matched_files:
+                    summary_table.append({
+                        "프로젝트명": it.get("project_name", ""),
+                        "파일명": it.get("file_name", ""),
+                        "보관 상대경로": it.get("rel_path", ""),
+                        "개정정보": it.get("document_revision", UNSPECIFIED_LABEL),
+                        "용도": it.get("usage", ""),
+                        "공종": it.get("discipline", ""),
+                        "업무": it.get("task_type", ""),
+                        "채택근거수": it.get("adopted_evidence_count", 0),
+                    })
+                st.dataframe(summary_table, use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# 2. AI 지식 어시스턴트 (참조 원본 파일 및 .md 리포트 원클릭 다운로드 포함)
+# 2. AI 지식 어시스턴트
 # ==============================================================================
 with tab_qa:
     with st.container(border=True):
@@ -724,7 +674,7 @@ with tab_qa:
             manuals_all = get_indexed_manual_list()
             sel_mans_qa = st.multiselect("특정 문서만 지정 검색 (선택사항)", manuals_all, placeholder="비워두면 전체 자동 검색")
 
-        if st.button("AI 실무 가이드 및 관련 자료 검색", type="primary", use_container_width=True):
+        if st.button("AI 실무 가이드 및 관련 자료 결과보기", type="primary", use_container_width=True):
             tag_parts = []
             if q_usages:
                 tag_parts.append("용도({0})".format(", ".join(q_usages)))
@@ -740,46 +690,32 @@ with tab_qa:
                 extra_query.strip()
             ).strip()
 
-            with st.spinner("사내 지식베이스를 분석하고 관련 원본 파일을 탐색하고 있습니다..."):
+            with st.spinner("사내 지식베이스를 고속 분석하고 있습니다..."):
                 ans, m_ctx, f_ctx = get_ai_response(
                     synthesized_query,
                     return_context=True,
                     target_manuals=sel_mans_qa if sel_mans_qa else None,
-                    channel="Web_QA"
+                    channel="웹포털(AI지식검색)"
                 )
-                ref_file_tuples = find_referenced_server_file_paths(ans, m_ctx, f_ctx, max_files=6)
             st.session_state["last_qa_answer"] = ans
             st.session_state["last_qa_ctx"] = (m_ctx, f_ctx)
-            st.session_state["last_qa_files"] = ref_file_tuples
+            st.session_state["last_qa_files"] = find_referenced_server_files("{0}\n{1}".format(ans, m_ctx), max_files=6)
 
     if st.session_state.get("last_qa_answer"):
         with st.container(border=True):
             st.markdown(st.session_state["last_qa_answer"])
-            st.divider()
 
-            # AI 답변 전문(.md) 및 참조된 사내 서버 파일 원클릭 다운로드 영역
-            st.markdown("##### 관련 사내 서버 문서 및 AI 가이드 즉시 다운로드")
             ref_files = st.session_state.get("last_qa_files", [])
-            dl_cols = st.columns(min(4, max(1, len(ref_files) + 1)))
-
-            with dl_cols[0]:
-                st.download_button(
-                    label="AI 답변 가이드 전문 (.md)",
-                    data=st.session_state["last_qa_answer"].encode("utf-8-sig"),
-                    file_name="BF_AI_실무가이드_답변전문.md",
-                    mime="text/markdown",
-                    use_container_width=True,
-                    type="primary"
-                )
-
-            for idx, (r_fname, r_fpath) in enumerate(ref_files):
-                if os.path.exists(r_fpath):
-                    col_target = dl_cols[(idx + 1) % len(dl_cols)]
-                    with col_target:
+            if ref_files:
+                st.markdown("---")
+                st.markdown("##### 참조된 사내 서버 원본 자료 즉시 다운로드")
+                dl_cols = st.columns(min(3, len(ref_files)))
+                for idx, (r_fname, r_fpath) in enumerate(ref_files):
+                    with dl_cols[idx % len(dl_cols)]:
                         try:
                             with open(r_fpath, "rb") as rf:
                                 st.download_button(
-                                    label="원본: {0}".format(r_fname[:22]),
+                                    label="다운로드: {0}".format(r_fname[:28]),
                                     data=rf.read(),
                                     file_name=r_fname,
                                     key="qa_ref_dl_{0}_{1}".format(idx, r_fname),

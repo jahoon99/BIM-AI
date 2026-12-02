@@ -18,8 +18,24 @@ BASE_DIR = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+from data_pipeline.evidence_consistency import (
+    UNSPECIFIED_LABEL,
+    classify_page_disciplines_and_tasks,
+    classify_slide_evidence,
+    evaluate_file_sales_eligibility,
+    extract_location_metadata,
+    extract_project_name_v2,
+    extract_quantity_rows_from_excel,
+    extract_revision_info,
+    make_stable_hash,
+    resolve_primary_usages,
+)
+
 ENV_PATH = os.path.join(BASE_DIR, ".env")
 load_dotenv(dotenv_path=ENV_PATH, override=True)
+
+# 증분 캐시 스키마 버전 (1순위 현장·근거 일치, 원본 추적 메타데이터 및 수량 행 추출 반영)
+MANIFEST_SCHEMA_VERSION = "v6_p1_evidence_consistency"
 
 
 def clean_env_val(key, default=""):
@@ -89,7 +105,23 @@ SHEET_ID = clean_env_val("SPREADSHEET_ID")
 os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
 
 
-def resolve_storage_paths():
+def resolve_storage_paths(custom_storage_root=None):
+    override_root = custom_storage_root or clean_env_val("BIM_LOCAL_ARCHIVE_ROOT")
+    if override_root and check_server_accessible(override_root):
+        srv_root = os.path.abspath(override_root)
+        idx_dir = os.path.join(srv_root, "00_시스템인덱스")
+        proj_out_dir = os.path.join(srv_root, "01_프로젝트_산출물")
+        archive_dir = os.path.join(srv_root, "99_bf_archive")
+        md_dir = os.path.join(idx_dir, "doc_markdown")
+        c_path = os.path.join(idx_dir, "chroma_db")
+        cat_json = os.path.join(idx_dir, "showcase_catalog.json")
+        sld_json = os.path.join(idx_dir, "showcase_slides_index.json")
+        excel_ledger = os.path.join(idx_dir, "BF_파일및벡터DB_관리대장.xlsx")
+        manifest_json = os.path.join(idx_dir, "sync_manifest_cache.json")
+        os.makedirs(idx_dir, exist_ok=True)
+        os.makedirs(md_dir, exist_ok=True)
+        return srv_root, idx_dir, proj_out_dir, archive_dir, md_dir, c_path, cat_json, sld_json, excel_ledger, manifest_json, True
+
     raw_srv = read_raw_server_path_from_env("SERVER_STORAGE_PATH")
     srv_ok = check_server_accessible(raw_srv) if raw_srv else False
     if raw_srv and srv_ok:
@@ -136,9 +168,10 @@ def resolve_storage_paths():
     IS_SERVER_ACCESSIBLE
 ) = resolve_storage_paths()
 
+QUANTITIES_JSON_PATH = os.path.join(SYSTEM_INDEX_DIR, "showcase_quantities_index.json")
+
 ADMIN_LEDGER_KEYWORDS = ["파일관리대장", "관리대장", "bf_파일및벡터db_관리대장", "vectordb_현황"]
 
-# [보완 1] 윈도우 탐색기 썸네일 캐시(Thumbs.db) 및 시스템 임시 파일 원천 제외 목록
 EXCLUDED_SYSTEM_FILES = {"thumbs.db", "desktop.ini", ".ds_store", "folder.jpg", "albumartsmall.jpg"}
 EXCLUDED_SYSTEM_EXTS = {".db", ".ini", ".tmp", ".temp", ".lnk", ".log", ".bak", ".pyc", ".json", ".md"}
 
@@ -157,14 +190,35 @@ MANUAL_OUTPUT_FOLDERS = {
     "08_bim기술제안및공정시뮬레이션"
 }
 
+# 1. 용도 (Usage) - 공동주택 및 단위세대 실무 키워드 대폭 확충
 TAXONOMY_USAGE = {
-    "데이터센터": ["데이터센터", "idc", "서버실", "전산동", "부평 데이터센터", "구로 데이터센터", "원창동데이터센터", "코로케이션", "항온항습", "ups"],
-    "공동주택": ["공동주택", "아파트", "lh", "주거", "오피스텔", "세대", "단위세대", "지하주차장", "분양", "주택재개발", "정비사업"],
-    "업무시설": ["업무시설", "사옥", "오피스", "키움", "파이낸스", "무교", "다동", "빌딩", "타워", "본사", "근린생활"],
-    "공장": ["공장", "플랜트", "생산동", "제조", "클린룸", "반도체", "배터리", "라인", "산업시설", "바이오", "r&pd", "정수장"],
-    "창고시설": ["창고", "물류", "물류센터", "냉동창고", "상온창고", "비축창고", "랙구간", "도크", "하역장", "스태커", "어시장"]
+    "데이터센터": [
+        "데이터센터", "idc", "서버실", "전산동", "부평 데이터센터", "구로 데이터센터",
+        "원창동데이터센터", "코로케이션", "항온항습", "ups"
+    ],
+    "공동주택": [
+        "공동주택", "아파트", "lh", "주거", "오피스텔", "세대", "단위세대", "세대평면",
+        "주동", "기준층", "발코니", "확장형", "알파룸", "펜트하우스", "팬트리", "드레스룸",
+        "현관", "욕실", "침실", "거실", "주방", "다용도실", "실외기실", "대피공간",
+        "부대복리", "문주", "경비실", "어린이집", "경로당", "작은도서관", "주민공동시설",
+        "지하주차장", "분양", "임대", "주택재개발", "정비사업", "재건축", "주택건설",
+        "59a", "59b", "74a", "84a", "84b", "84c", "59타입", "84타입"
+    ],
+    "업무시설": [
+        "업무시설", "사옥", "오피스", "키움", "파이낸스", "무교", "다동",
+        "빌딩", "타워", "본사", "근린생활", "코어", "임대오피스"
+    ],
+    "공장": [
+        "공장", "플랜트", "생산동", "제조", "클린룸", "반도체", "배터리",
+        "라인", "산업시설", "바이오", "r&pd", "정수장", "수처리"
+    ],
+    "창고시설": [
+        "창고", "물류", "물류센터", "냉동창고", "상온창고", "비축창고",
+        "랙구간", "도크", "하역장", "스태커", "어시장"
+    ]
 }
 
+# 2. 공법 (Method)
 TAXONOMY_METHOD = {
     "탑다운": ["탑다운", "top-down", "top down", "역타", "역타공법", "prd", "rcd", "기둥박기", "흙막이 가시설"],
     "순타": ["순타", "순타공법", "오픈컷", "open cut", "순방향"],
@@ -172,21 +226,28 @@ TAXONOMY_METHOD = {
     "모듈": ["모듈", "모듈러", "modular", "osc", "탈현장", "유닛", "공장제작", "포드"]
 }
 
+# 3. 공종 (Discipline)
 TAXONOMY_DISCIPLINE = {
-    "RC": ["rc", "철근콘크리트", "콘크리트", "철근", "거푸집", "골조", "슬래브", "벽체", "기초", "옹벽", "헌치", "버림콘"],
+    "RC": ["rc", "철근콘크리트", "콘크리트", "철근", "거푸집", "골조", "슬래브", "벽체", "기초", "옹벽", "헌치", "버림콘", "단위세대", "조적", "미장"],
     "철골": ["철골", "steel", "h형강", "철골보", "철골기둥", "데크플레이트", "접합부", "트러스", "브레이싱", "앙카"],
-    "단열공사": ["단열", "단열재", "압출법", "비드법", "그라스울", "미네랄울", "열관류율", "결로", "외단열", "내단열", "수장"],
+    "단열공사": ["단열", "단열재", "압출법", "비드법", "그라스울", "미네랄울", "열관류율", "결로", "외단열", "내단열", "수장", "수장공사", "석고보드", "마감"],
     "방수공사": ["방수", "우레탄", "시트방수", "도막방수", "액체방수", "지붕방수", "외벽방수", "방근", "코킹", "실란트"],
-    "MEP(기계/전기/설비)": ["mep", "설비", "기계", "전기", "배관", "덕트", "공조", "소방", "케이블트레이", "위생"],
+    "MEP(기계/전기/설비)": ["mep", "설비", "기계", "전기", "배관", "덕트", "공조", "소방", "케이블트레이", "위생", "스프링클러", "제연"],
     "토목/가시설": ["토목", "가시설", "흙막이", "띠장", "버팀보", "어스앙카", "cip", "슬러리월", "부대토목", "굴착"]
 }
 
+# 4. 업무 (Task)
 TAXONOMY_TASK = {
-    "설계검토": ["설계검토", "검토보고", "검토리스트", "체크리스트", "간섭", "clash", "도서상이", "오류", "누락", "시공성", "결과보고"],
-    "수량": ["수량", "물량", "산출", "산출서", "비교표", "견적", "견적서", "내역", "일위대가", "qto", "boq", "할증"],
+    "설계검토": ["설계검토", "검토보고", "검토리스트", "체크리스트", "간섭", "clash", "도서상이", "오류", "누락", "시공성", "결과보고", "단위세대"],
+    "수량": ["수량", "물량", "산출", "산출서", "비교표", "견적", "견적서", "내역", "일위대가", "qto", "boq", "할증", "집계표"],
     "공정시뮬레이션": ["공정", "시뮬레이션", "기술제안", "4d", "타임라이너", "timeliner", "공기", "공정표", "애니메이션", "영상"],
     "표준세팅/가이드": ["템플릿", "패밀리", "매개변수", "파라미터", "지침", "가이드", "스펙북", "자재마감", "수행계획", "bep"]
 }
+
+UNIT_HOUSEHOLD_PRIORITY_KEYWORDS = [
+    "단위세대", "세대평면", "세대", "주동", "기준층", "발코니", "확장형", "드레스룸",
+    "팬트리", "욕실", "현관", "거실", "침실", "수장", "단열", "마감", "골조"
+]
 
 MEDIA_EXT_MAP = {
     "PDF 장표/문서": {".pdf", ".pptx", ".docx"},
@@ -196,7 +257,6 @@ MEDIA_EXT_MAP = {
     "BIM 원본(.rvt/.rfa/.rte)": {".rvt", ".rfa", ".rte", ".nwc", ".nwd", ".dwg", ".txt"}
 }
 
-# [보완 2] Manual_Folder, BIM_File_Folder 등이 프로젝트명으로 잘못 추출되지 않도록 완벽 차단
 STOP_FOLDER_TOKENS = {
     "00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "99",
     "bf", "archive", "bim", "file", "folder", "manual",
@@ -215,12 +275,6 @@ GUIDELINE_EXCLUDE_KEYWORDS = [
     "스펙북", "기준서", "표준공종", "사전 검토 사항", "사전검토사항", "체크리스트 양식"
 ]
 
-INHOUSE_OUTPUT_KEYWORDS = [
-    "검토보고서", "결과보고서", "검토리스트", "준공", "납품", "수량", "산출서", "비교표",
-    "견적", "내역", "시뮬레이션", "기술제안", "간섭", "데이터센터", "파이낸스", "키움",
-    "무교다동", "바이오사이언스", "어시장"
-]
-
 INVALID_LEGACY_PROJECT_NAMES = {
     "Manual_Folder 프로젝트",
     "BIM_File_Folder 프로젝트",
@@ -230,92 +284,21 @@ INVALID_LEGACY_PROJECT_NAMES = {
 
 
 def is_inhouse_output_file(rel_folder, file_name, body_text=""):
-    f_low = file_name.lower()
-    folder_low = rel_folder.lower()
-    ext_low = os.path.splitext(f_low)[1]
-
-    if ext_low in {".rte", ".txt", ".rfa"}:
-        return False
-    if any(ak in f_low for ak in ADMIN_LEDGER_KEYWORDS):
-        return False
-
-    for g_folder in MANUAL_GUIDELINE_FOLDERS:
-        if g_folder in folder_low:
-            return False
-
-    for o_folder in MANUAL_OUTPUT_FOLDERS:
-        if o_folder in folder_low:
-            if any(k in f_low for k in ["적용지침", "가이드북", "사전 검토 사항", "사전검토사항", "양식"]):
-                return False
-            return True
-
-    if any(gk in f_low for gk in GUIDELINE_EXCLUDE_KEYWORDS):
-        if not any(ok in f_low for ok in ["검토보고서", "결과보고서", "준공", "수량", "비교표", "견적", "기술제안"]):
-            return False
-
-    head_low = (body_text or "")[:600].lower()
-    if any(gk in head_low for gk in ["적용지침", "지침서", "가이드북", "업무수행계획서"]):
-        if not any(ok in f_low for ok in ["검토보고서", "결과보고서"]):
-            return False
-
-    return True
+    is_eligible, _, _ = evaluate_file_sales_eligibility(rel_folder, file_name, body_text)
+    return is_eligible
 
 
 def extract_project_name(rel_folder, file_name, body_text=""):
-    """
-    [정밀 프로젝트명 추출기]
-    Manual_Folder, BIM_File_Folder 등 상위 시스템 폴더명을 철저히 배제하고,
-    파일명과 본문에서 실제 수행 프로젝트명(구로 데이터센터, 원창동 데이터센터, 활성탄 비축창고 등)을 정확히 추출합니다.
-    """
-    combined_head = "{0} {1} {2}".format(rel_folder, file_name, (body_text or "")[:500])
-    low_head = combined_head.lower()
-
-    if "구로" in low_head and "데이터" in low_head:
-        return "구로 데이터센터 프로젝트"
-    if "부평" in low_head and "데이터" in low_head:
-        return "부평 데이터센터 프로젝트"
-    if "원창동" in low_head and "데이터" in low_head:
-        return "원창동 데이터센터 프로젝트"
-    if "수자원공사" in low_head or "활성탄" in low_head:
-        return "한국수자원공사 활성탄 비축창고 프로젝트"
-    if "구리" in low_head and "수택" in low_head:
-        return "구리 수택지구 주택재개발 프로젝트"
-    if any(k in low_head for k in ["키움", "파이낸스스퀘어", "kfsq"]):
-        return "키움 파이낸스스퀘어(사옥) 프로젝트"
-    if "무교" in low_head or "다동" in low_head:
-        return "무교다동 업무시설 프로젝트"
-    if "바이오사이언스" in low_head or "r&pd" in low_head:
-        return "SK바이오사이언스 R&PD 프로젝트"
-    if "공동어시장" in low_head:
-        return "부산공동어시장 현대화 프로젝트"
-
-    # 1순위: 파일명에서 의미 있는 프로젝트 토큰 추출 (폴더명보다 파일명이 훨씬 정확함)
-    base = os.path.splitext(file_name)[0]
-    base_clean = re.sub(r"^\[[^\]]+\]\s*", "", base)
-    base_no_prefix = re.sub(r'^(20\d{2}|\d{6}|\d{4}|[aA]_|[sS]_|[cC]_|[mM]_)+[_\-\s]*', '', base_clean)
-    tokens = [t.strip() for t in re.split(r'[_\-\s\[\]\(\)]', base_no_prefix) if len(t.strip()) >= 2]
-    for tok in tokens:
-        tok_low = tok.lower()
-        if tok_low not in STOP_FOLDER_TOKENS and not re.match(r'^\d+$', tok_low):
-            return "{0} 프로젝트".format(tok)
-
-    # 2순위: 하위 폴더명에서 추출 (단, Manual_Folder, BIM_File_Folder 및 9분류 폴더는 완전 배제)
-    parts = [p.strip() for p in re.split(r'[\\/]', rel_folder) if p.strip()]
-    for p in reversed(parts):
-        p_low = p.lower()
-        if p_low in MANUAL_GUIDELINE_FOLDERS or p_low in MANUAL_OUTPUT_FOLDERS or p_low in STOP_FOLDER_TOKENS:
-            continue
-        clean_p = re.sub(r'^\d+[_\-\s]*', '', p).strip()
-        if clean_p and clean_p.lower() not in STOP_FOLDER_TOKENS and len(clean_p) >= 2:
-            if not clean_p.endswith("프로젝트"):
-                return "{0} 프로젝트".format(clean_p)
-            return clean_p
-
-    return "사내 수행 프로젝트"
+    return extract_project_name_v2(rel_folder, file_name, body_text)
 
 
-def analyze_multi_labels(text_content, rule_dict, fallback_list=None, rel_folder=""):
-    t_low = "{0} {1}".format(rel_folder or "", text_content or "").lower()
+def analyze_multi_labels(text_content, rule_dict, fallback_list=None, rel_folder="", file_name=""):
+    f_low = (file_name or "").lower()
+    # 파일명에 '_토목'이 명시된 전용 토목 보고서인 경우, 공종을 토목/가시설로 엄격히 분리
+    if rule_dict is TAXONOMY_DISCIPLINE and ("_토목" in f_low or "토목보고서" in f_low):
+        return ["토목/가시설"]
+
+    t_low = "{0} {1} {2}".format(rel_folder or "", file_name or "", text_content or "").lower()
     matched = []
     for label, kw_list in rule_dict.items():
         hit_count = sum(1 for k in kw_list if k in t_low)
@@ -326,6 +309,25 @@ def analyze_multi_labels(text_content, rule_dict, fallback_list=None, rel_folder
     if res:
         return res
     return list(fallback_list) if fallback_list else ["일반/공통"]
+
+
+def compute_arch_priority(file_name, text_content):
+    """
+    [단위세대 및 건축 장표 우선 정렬 점수 산출기]
+    토목/흙막이 전용 장표보다 단위세대·주동·기준층·골조·단열·수장 등 건축 핵심 장표가
+    최상단에 우선 배치되도록 가중치 점수를 부여합니다.
+    """
+    f_low = (file_name or "").lower()
+    t_low = (text_content or "").lower()
+    score = 0
+    if "_토목" in f_low:
+        score -= 10
+    if any(k in t_low for k in ["흙막이", "가시설", "어스앙카", "버팀보", "띠장"]) and "단위세대" not in t_low:
+        score -= 5
+    for uk in UNIT_HOUSEHOLD_PRIORITY_KEYWORDS:
+        if uk in t_low or uk in f_low:
+            score += 4
+    return score
 
 
 def detect_media_type(ext_low):
@@ -395,7 +397,6 @@ def distribute_to_project_output_folder(item, src_path):
     tagged_fname = "[{0}_{1}_{2}] {3}".format(proj_short, usage_short, method_short, clean_fname)
     tagged_fname = re.sub(r'[\\/:*?"<>|]', '_', tagged_fname)
 
-    # 만약 이전에 "[Manual_Folder_...]" 이름으로 잘못 복사된 파일이 있다면 자동 삭제
     for old_f in os.listdir(dest_dir):
         if old_f.endswith(clean_fname) and old_f.startswith("[Manual_Folder_") and old_f != tagged_fname:
             try:
@@ -412,16 +413,22 @@ def distribute_to_project_output_folder(item, src_path):
         return src_path
 
 
-def get_expected_md_path(fname):
-    safe_stem = re.sub(r'[\\/:*?"<>|]', '_', os.path.splitext(fname)[0])[:60]
-    return os.path.join(DOC_MARKDOWN_DIR, "{0}_분석.md".format(safe_stem))
+def get_expected_md_path(fname, rel_path="", md_dir=None):
+    target_dir = md_dir or DOC_MARKDOWN_DIR
+    safe_stem = re.sub(r'[\\/:*?"<>|]', '_', os.path.splitext(fname)[0])[:52]
+    if rel_path:
+        rp_hash = make_stable_hash(rel_path.replace("\\", "/").lower(), 8)
+        return os.path.join(target_dir, "{0}_{1}_분석.md".format(safe_stem, rp_hash))
+    return os.path.join(target_dir, "{0}_분석.md".format(safe_stem))
 
 
-def save_per_file_markdown_summary(item, page_blocks, slide_records):
+def save_per_file_markdown_summary(item, page_blocks, slide_records, md_dir=None):
     try:
-        os.makedirs(DOC_MARKDOWN_DIR, exist_ok=True)
+        target_dir = md_dir or DOC_MARKDOWN_DIR
+        os.makedirs(target_dir, exist_ok=True)
         fname = item.get("file_name", "문서")
-        md_path = get_expected_md_path(fname)
+        rel_path = item.get("rel_path", "")
+        md_path = get_expected_md_path(fname, rel_path=rel_path, md_dir=target_dir)
 
         md_lines = [
             "# 문서 분석 리포트: {0}".format(fname),
@@ -441,7 +448,7 @@ def save_per_file_markdown_summary(item, page_blocks, slide_records):
 
         if slide_records:
             md_lines.append("## 2. 사내 산출물 장표(슬라이드) 목차 ({0}장)".format(len(slide_records)))
-            for s in slide_records[:40]:
+            for s in slide_records[:60]:
                 md_lines.append("- **[{0}p] {1}** (용도:{2} | 공법:{3} | 공종:{4})".format(
                     s["page_num"], s["slide_title"],
                     "/".join(s.get("usages", [])),
@@ -452,7 +459,7 @@ def save_per_file_markdown_summary(item, page_blocks, slide_records):
 
         if page_blocks:
             md_lines.append("## 3. 추출된 본문 핵심 텍스트")
-            for loc_label, blk_txt in page_blocks[:25]:
+            for loc_label, blk_txt in page_blocks[:35]:
                 md_lines.append("### [{0}]".format(loc_label))
                 md_lines.append(blk_txt[:1000])
                 md_lines.append("")
@@ -477,11 +484,20 @@ def infer_default_task_from_folder(rel_folder, is_output):
     return ["설계검토" if is_output else "표준세팅/가이드"]
 
 
-def extract_text_and_slides_from_file(file_path, rel_folder=""):
+def extract_file_evidence(file_path, rel_folder="", rel_path=""):
+    """
+    [1순위 현장·근거 일치 정밀 추출기]
+    - PDF·PPTX의 표지·목차·끝표지·표준양식을 배제하고 실질 자사 수행 장표만 채택한다.
+    - Excel 수량산출서에서 시트·셀 범위·값·단위가 추적 가능한 수량 행을 구조화 추출한다.
+    - 모든 채택 근거에 현장, 동·층·세대 타입, 업무, 공종, 원본 경로, 개정정보(없으면 미기재)를 기록한다.
+    """
     ext = os.path.splitext(file_path)[1].lower()
     fname = os.path.basename(file_path)
+    rel_key = (rel_path or os.path.join(rel_folder, fname)).replace("\\", "/")
     page_blocks = []
     slide_records = []
+    quantity_records = []
+    excluded_slides = []
 
     try:
         if ext == ".pdf":
@@ -489,45 +505,79 @@ def extract_text_and_slides_from_file(file_path, rel_folder=""):
             reader = pypdf.PdfReader(file_path)
             total_pages = len(reader.pages)
 
-            first_pages_txt = ""
-            for p_i in range(min(3, total_pages)):
-                first_pages_txt += "\n" + ((reader.pages[p_i].extract_text() or "").strip())
-
-            is_output = is_inhouse_output_file(rel_folder, fname, first_pages_txt)
-            proj_name = extract_project_name(rel_folder, fname, first_pages_txt)
-            default_tasks = infer_default_task_from_folder(rel_folder, is_output)
-
-            doc_ctx = "{0} {1} {2}".format(rel_folder, fname, first_pages_txt)
-            doc_usages = analyze_multi_labels(doc_ctx, TAXONOMY_USAGE, ["일반건축"], rel_folder)
-            doc_methods = analyze_multi_labels(doc_ctx, TAXONOMY_METHOD, ["일반공법"], rel_folder)
-            doc_discs = analyze_multi_labels(doc_ctx, TAXONOMY_DISCIPLINE, ["RC"], rel_folder)
-            doc_tasks = analyze_multi_labels(doc_ctx, TAXONOMY_TASK, default_tasks, rel_folder)
-
+            raw_pages = []
             for idx, page in enumerate(reader.pages):
                 page_num = idx + 1
                 txt = (page.extract_text() or "").strip()
                 if txt:
                     page_blocks.append(("p.{0}".format(page_num), txt))
+                    raw_pages.append((page_num, txt))
 
-                if is_output and page_num <= 80 and len(txt) >= 10:
+            full_doc_txt = "\n".join([x[1] for x in raw_pages])
+            first_pages_txt = "\n".join([x[1] for x in raw_pages[:3]])
+
+            is_output, asset_role, excl_reason = evaluate_file_sales_eligibility(rel_folder, fname, first_pages_txt)
+            proj_name = extract_project_name(rel_folder, fname, first_pages_txt)
+            default_tasks = infer_default_task_from_folder(rel_folder, is_output)
+            doc_rev = extract_revision_info(fname, first_pages_txt)
+
+            doc_ctx = "{0} {1} {2}".format(rel_folder, fname, full_doc_txt[:60000])
+            doc_usages = resolve_primary_usages(rel_folder, fname, first_pages_txt, full_doc_txt, TAXONOMY_USAGE)
+            doc_methods = analyze_multi_labels(doc_ctx, TAXONOMY_METHOD, ["일반공법"], rel_folder, fname)
+            doc_discs = analyze_multi_labels(doc_ctx, TAXONOMY_DISCIPLINE, ["RC"], rel_folder, fname)
+
+            if is_output:
+                for page_num, txt in raw_pages:
+                    is_ev, page_role, p_reason = classify_slide_evidence(page_num, total_pages, txt, fname, rel_folder)
+                    if not is_ev:
+                        excluded_slides.append({
+                            "project_name": proj_name,
+                            "parent_file": fname,
+                            "parent_path": file_path,
+                            "page_num": page_num,
+                            "page_role": page_role,
+                            "exclusion_reason": p_reason,
+                        })
+                        continue
+
                     lines = [ln.strip() for ln in txt.splitlines() if len(ln.strip()) >= 2]
-                    slide_title = lines[0][:60] if lines else "{0}p 장표".format(page_num)
-                    page_ctx = "{0} {1}".format(fname, txt)
+                    slide_title = lines[0][:80] if lines else "{0}p 장표".format(page_num)
+                    page_discs, page_tasks = classify_page_disciplines_and_tasks(
+                        txt, fname, rel_folder, default_tasks=default_tasks, doc_discs=doc_discs
+                    )
+                    loc_meta = extract_location_metadata(txt)
+                    page_rev = extract_revision_info(fname, first_pages_txt, txt)
+                    if page_rev == UNSPECIFIED_LABEL:
+                        page_rev = doc_rev
 
+                    ev_id = "SLD-{0}".format(make_stable_hash("{0}|p.{1}".format(rel_key, page_num), 10))
                     slide_records.append({
+                        "evidence_id": ev_id,
+                        "evidence_type": "slide",
                         "project_name": proj_name,
                         "parent_file": fname,
                         "parent_path": file_path,
+                        "source_path": file_path,
+                        "rel_folder": rel_folder,
+                        "rel_path": rel_key,
                         "page_num": page_num,
                         "total_pages": total_pages,
+                        "source_location": "p.{0}".format(page_num),
                         "slide_title": slide_title,
                         "slide_text": txt[:700],
                         "slide_pdf_path": file_path,
                         "is_inhouse_output": True,
-                        "usages": analyze_multi_labels(page_ctx, TAXONOMY_USAGE, doc_usages, rel_folder),
-                        "methods": analyze_multi_labels(page_ctx, TAXONOMY_METHOD, doc_methods, rel_folder),
-                        "disciplines": analyze_multi_labels(page_ctx, TAXONOMY_DISCIPLINE, doc_discs, rel_folder),
-                        "tasks": analyze_multi_labels(page_ctx, TAXONOMY_TASK, doc_tasks, rel_folder)
+                        "is_sales_evidence": True,
+                        "page_role": page_role,
+                        "document_revision": page_rev,
+                        "building": loc_meta["building"],
+                        "floor": loc_meta["floor"],
+                        "unit_type": loc_meta["unit_type"],
+                        "arch_priority": compute_arch_priority(fname, txt),
+                        "usages": list(doc_usages),
+                        "methods": list(doc_methods),
+                        "disciplines": page_discs,
+                        "tasks": page_tasks,
                     })
 
         elif ext == ".pptx":
@@ -543,35 +593,70 @@ def extract_text_and_slides_from_file(file_path, rel_folder=""):
                     page_blocks.append(("Slide {0}".format(page_num), joined))
                     all_slide_txts.append((page_num, joined))
 
+            full_doc_txt = "\n".join([x[1] for x in all_slide_txts])
             head_txt = "\n".join([x[1] for x in all_slide_txts[:3]])
-            is_output = is_inhouse_output_file(rel_folder, fname, head_txt)
+            is_output, _, _ = evaluate_file_sales_eligibility(rel_folder, fname, head_txt)
             proj_name = extract_project_name(rel_folder, fname, head_txt)
             default_tasks = infer_default_task_from_folder(rel_folder, is_output)
-            doc_ctx = "{0} {1} {2}".format(rel_folder, fname, head_txt)
-            doc_usages = analyze_multi_labels(doc_ctx, TAXONOMY_USAGE, ["일반건축"], rel_folder)
-            doc_methods = analyze_multi_labels(doc_ctx, TAXONOMY_METHOD, ["일반공법"], rel_folder)
-            doc_discs = analyze_multi_labels(doc_ctx, TAXONOMY_DISCIPLINE, ["RC"], rel_folder)
-            doc_tasks = analyze_multi_labels(doc_ctx, TAXONOMY_TASK, default_tasks, rel_folder)
+            doc_rev = extract_revision_info(fname, head_txt)
+
+            doc_ctx = "{0} {1} {2}".format(rel_folder, fname, full_doc_txt[:60000])
+            doc_usages = resolve_primary_usages(rel_folder, fname, head_txt, full_doc_txt, TAXONOMY_USAGE)
+            doc_methods = analyze_multi_labels(doc_ctx, TAXONOMY_METHOD, ["일반공법"], rel_folder, fname)
+            doc_discs = analyze_multi_labels(doc_ctx, TAXONOMY_DISCIPLINE, ["RC"], rel_folder, fname)
 
             if is_output:
                 for page_num, joined in all_slide_txts:
+                    is_ev, page_role, p_reason = classify_slide_evidence(page_num, total_slides, joined, fname, rel_folder)
+                    if not is_ev:
+                        excluded_slides.append({
+                            "project_name": proj_name,
+                            "parent_file": fname,
+                            "parent_path": file_path,
+                            "page_num": page_num,
+                            "page_role": page_role,
+                            "exclusion_reason": p_reason,
+                        })
+                        continue
+
                     lines = [ln.strip() for ln in joined.splitlines() if len(ln.strip()) >= 2]
-                    slide_title = lines[0][:60] if lines else "Slide {0}".format(page_num)
-                    page_ctx = "{0} {1}".format(fname, joined)
+                    slide_title = lines[0][:80] if lines else "Slide {0}".format(page_num)
+                    page_discs, page_tasks = classify_page_disciplines_and_tasks(
+                        joined, fname, rel_folder, default_tasks=default_tasks, doc_discs=doc_discs
+                    )
+                    loc_meta = extract_location_metadata(joined)
+                    page_rev = extract_revision_info(fname, head_txt, joined)
+                    if page_rev == UNSPECIFIED_LABEL:
+                        page_rev = doc_rev
+
+                    ev_id = "SLD-{0}".format(make_stable_hash("{0}|Slide.{1}".format(rel_key, page_num), 10))
                     slide_records.append({
+                        "evidence_id": ev_id,
+                        "evidence_type": "slide",
                         "project_name": proj_name,
                         "parent_file": fname,
                         "parent_path": file_path,
+                        "source_path": file_path,
+                        "rel_folder": rel_folder,
+                        "rel_path": rel_key,
                         "page_num": page_num,
                         "total_pages": total_slides,
+                        "source_location": "Slide {0}".format(page_num),
                         "slide_title": slide_title,
                         "slide_text": joined[:700],
                         "slide_pdf_path": file_path,
                         "is_inhouse_output": True,
-                        "usages": analyze_multi_labels(page_ctx, TAXONOMY_USAGE, doc_usages, rel_folder),
-                        "methods": analyze_multi_labels(page_ctx, TAXONOMY_METHOD, doc_methods, rel_folder),
-                        "disciplines": analyze_multi_labels(page_ctx, TAXONOMY_DISCIPLINE, doc_discs, rel_folder),
-                        "tasks": analyze_multi_labels(page_ctx, TAXONOMY_TASK, doc_tasks, rel_folder)
+                        "is_sales_evidence": True,
+                        "page_role": page_role,
+                        "document_revision": page_rev,
+                        "building": loc_meta["building"],
+                        "floor": loc_meta["floor"],
+                        "unit_type": loc_meta["unit_type"],
+                        "arch_priority": compute_arch_priority(fname, joined),
+                        "usages": list(doc_usages),
+                        "methods": list(doc_methods),
+                        "disciplines": page_discs,
+                        "tasks": page_tasks,
                     })
 
         elif ext == ".docx":
@@ -591,12 +676,41 @@ def extract_text_and_slides_from_file(file_path, rel_folder=""):
             wb = openpyxl.load_workbook(file_path, data_only=True)
             for sname in wb.sheetnames:
                 ws = wb[sname]
-                s_lines = []
-                for r in list(ws.iter_rows(values_only=True))[:150]:
+                s_lines = [sname]
+                for r in list(ws.iter_rows(values_only=True))[:200]:
                     if any(c is not None for c in r):
                         s_lines.append(" | ".join(["" if c is None else str(c) for c in r]))
-                if s_lines:
+                if len(s_lines) > 1:
                     page_blocks.append(("시트:{0}".format(sname), "\n".join(s_lines)))
+
+            full_xl_txt = "\n".join([b[1] for b in page_blocks])
+            head_xl_txt = full_xl_txt[:1500]
+            is_output, _, _ = evaluate_file_sales_eligibility(rel_folder, fname, head_xl_txt)
+            proj_name = extract_project_name(rel_folder, fname, head_xl_txt)
+            doc_usages = resolve_primary_usages(rel_folder, fname, head_xl_txt, full_xl_txt, TAXONOMY_USAGE)
+            doc_methods = analyze_multi_labels(
+                "{0} {1} {2}".format(rel_folder, fname, full_xl_txt[:30000]), TAXONOMY_METHOD, ["일반공법"], rel_folder, fname
+            )
+            doc_discs = analyze_multi_labels(
+                "{0} {1} {2}".format(rel_folder, fname, full_xl_txt[:30000]), TAXONOMY_DISCIPLINE, ["RC"], rel_folder, fname
+            )
+            rel_low = (rel_folder or "").lower()
+            is_quantity_workbook = (
+                "06_bim수량산출서" in rel_low
+                or "07_bim견적서" in rel_low
+                or any(k in fname.lower() for k in ("수량", "물량", "견적", "비교표"))
+            )
+            if is_output and is_quantity_workbook:
+                quantity_records = extract_quantity_rows_from_excel(
+                    file_path=file_path,
+                    rel_folder=rel_folder,
+                    project_name=proj_name,
+                    usages=doc_usages,
+                    methods=doc_methods,
+                    default_disciplines=doc_discs,
+                    is_sales_presentable=True,
+                    rel_path=rel_key,
+                )
 
         elif ext in {".txt", ".csv"}:
             for enc in ("utf-8-sig", "utf-16", "cp949"):
@@ -612,6 +726,11 @@ def extract_text_and_slides_from_file(file_path, rel_folder=""):
         print("[본문 분석 경고] {0}: {1}".format(fname, e))
 
     full_body_text = "\n".join([b[1] for b in page_blocks])
+    return page_blocks, full_body_text, slide_records, quantity_records, excluded_slides
+
+
+def extract_text_and_slides_from_file(file_path, rel_folder="", rel_path=""):
+    page_blocks, full_body_text, slide_records, _, _ = extract_file_evidence(file_path, rel_folder=rel_folder, rel_path=rel_path)
     return page_blocks, full_body_text, slide_records
 
 
@@ -631,12 +750,6 @@ def _build_local_fallback_vector(text_str, dim=3072):
 
 
 def ingest_and_summarize_chunks(new_catalog_pairs, cached_vdb_rows, active_file_names):
-    """
-    [완전 증분(Incremental) ChromaDB 적재 및 2번 시트 통계 통합기]
-    - 변경되지 않은 기존 문서는 캐시된 청크 통계(cached_vdb_rows)를 그대로 사용하여 0.001초 만에 통과합니다.
-    - 새로 추가·수정된 문서(new_catalog_pairs)만 청크 분할 및 배치 임베딩을 수행합니다.
-    - 삭제된 파일이나 Thumbs.db 같은 시스템 파일이 기존 ChromaDB에 남아 있다면 자동으로 정리합니다.
-    """
     splitter = RecursiveCharacterTextSplitter(chunk_size=1200, chunk_overlap=150)
 
     col = None
@@ -647,7 +760,6 @@ def ingest_and_summarize_chunks(new_catalog_pairs, cached_vdb_rows, active_file_
         if col is not None:
             existing_data = col.get(include=["metadatas"])
             existing_ids = set(existing_data.get("ids", []))
-            # 삭제된 파일이나 .md/Thumbs.db 유령 청크가 DB에 남아 있으면 자동 제거
             stale_ids = []
             for cid, meta in zip(existing_data.get("ids", []), existing_data.get("metadatas", [])):
                 if meta:
@@ -690,7 +802,8 @@ def ingest_and_summarize_chunks(new_catalog_pairs, cached_vdb_rows, active_file_
         proj_name = item.get("project_name", "공통")
         task_cat = item.get("task_type", "설계검토")
         rel_folder = item.get("rel_folder", "사내서버")
-        file_hash = hashlib.md5(fname.encode("utf-8")).hexdigest()[:10]
+        rel_path_key = item.get("rel_path") or os.path.join(rel_folder, fname)
+        file_hash = hashlib.md5(rel_path_key.replace("\\", "/").encode("utf-8")).hexdigest()[:10]
 
         doc_chunk_cnt = 0
         doc_total_chars = 0
@@ -719,7 +832,6 @@ def ingest_and_summarize_chunks(new_catalog_pairs, cached_vdb_rows, active_file_
                         ),
                         "drive_link": fpath
                     }
-                    # 기존 ID가 있더라도 프로젝트명이나 폴더가 바뀐 재분석 대상이면 upsert로 최신 메타데이터 갱신
                     pending_ids.append(cid)
                     pending_docs.append(sc_clean)
                     pending_metas.append(meta)
@@ -747,7 +859,6 @@ def ingest_and_summarize_chunks(new_catalog_pairs, cached_vdb_rows, active_file_
             b_docs = pending_docs[i:i + batch_size]
             b_metas = pending_metas[i:i + batch_size]
 
-            # 이미 벡터가 들어 있는 청크인지 확인하여 불필요한 API 재호출 방지
             need_embed = any(bid not in existing_ids for bid in b_ids)
             b_vecs = None
 
@@ -882,14 +993,160 @@ def _save_manifest_cache(cache_dict):
         pass
 
 
+def scan_local_archive_to_index(storage_root):
+    """
+    사내 운영 서버·ChromaDB·Google Sheets를 건드리지 않고, 지정된 로컬 아카이브 루트
+    (<storage_root>/99_bf_archive)만 스캔하여 <storage_root>/00_시스템인덱스 아래에
+    showcase_catalog.json, showcase_slides_index.json, showcase_quantities_index.json을 생성한다.
+    """
+    storage_root = os.path.abspath(storage_root)
+    idx_dir = os.path.join(storage_root, "00_시스템인덱스")
+    archive_dir = os.path.join(storage_root, "99_bf_archive")
+    os.makedirs(idx_dir, exist_ok=True)
+    scan_root = archive_dir if os.path.exists(archive_dir) else storage_root
+
+    all_catalog_items = []
+    showcase_output_items = []
+    all_slides = []
+    all_quantities = []
+    excluded_report = []
+
+    excluded_dirs = {"00_시스템인덱스", "01_프로젝트_산출물", "chroma_db", "showcase_slides", "doc_markdown", ".git", "__pycache__"}
+
+    for root, dirs, files in os.walk(scan_root):
+        dirs[:] = [d for d in dirs if d not in excluded_dirs and not d.startswith(".")]
+        for fname in sorted(files):
+            f_low = fname.lower()
+            ext_low = os.path.splitext(f_low)[1]
+            if fname.startswith(("~$", ".")):
+                continue
+            if f_low in EXCLUDED_SYSTEM_FILES or ext_low in EXCLUDED_SYSTEM_EXTS:
+                continue
+            if any(ak in f_low for ak in ADMIN_LEDGER_KEYWORDS):
+                continue
+
+            full_path = os.path.join(root, fname)
+            rel_path = os.path.relpath(full_path, storage_root).replace("\\", "/")
+            rel_folder = os.path.dirname(rel_path) or "99_bf_archive"
+
+            try:
+                stat = os.stat(full_path)
+                size_mb = round(stat.st_size / (1024 * 1024), 2)
+                mtime_str = datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
+            except Exception:
+                size_mb = 0.0
+                mtime_str = ""
+
+            page_blocks, body_text, slide_records, quantity_records, excl_slides = extract_file_evidence(
+                full_path, rel_folder=rel_folder, rel_path=rel_path
+            )
+            is_output, asset_role, excl_reason = evaluate_file_sales_eligibility(rel_folder, fname, body_text[:1200])
+            proj_name = extract_project_name(rel_folder, fname, body_text)
+            default_tasks = infer_default_task_from_folder(rel_folder, is_output)
+            doc_rev = extract_revision_info(fname, body_text[:1500])
+
+            analysis_corpus = "{0} {1} {2}".format(rel_folder, fname, body_text[:60000])
+            usages = resolve_primary_usages(rel_folder, fname, body_text[:1500], body_text, TAXONOMY_USAGE)
+            methods = analyze_multi_labels(analysis_corpus, TAXONOMY_METHOD, ["일반공법"], rel_folder, fname)
+            disciplines = analyze_multi_labels(analysis_corpus, TAXONOMY_DISCIPLINE, ["RC"], rel_folder, fname)
+            tasks = analyze_multi_labels(analysis_corpus, TAXONOMY_TASK, default_tasks, rel_folder, fname)
+            if quantity_records and "수량" not in tasks:
+                tasks = ["수량"] + tasks
+            media_type = detect_media_type(ext_low)
+
+            if not is_output:
+                excluded_report.append({
+                    "type": "file",
+                    "rel_path": rel_path,
+                    "file_name": fname,
+                    "reason": excl_reason,
+                })
+            for es in excl_slides:
+                excluded_report.append({
+                    "type": "slide",
+                    "rel_path": rel_path,
+                    "file_name": fname,
+                    "page_num": es.get("page_num"),
+                    "page_role": es.get("page_role"),
+                    "reason": es.get("exclusion_reason"),
+                })
+
+            if is_output and slide_records:
+                all_slides.extend(slide_records)
+            if is_output and quantity_records:
+                all_quantities.extend(quantity_records)
+
+            content_summary = body_text[:180].replace("\n", " ").strip() if body_text else "시각/모델 원본 자산"
+            item = {
+                "project_name": proj_name,
+                "file_name": fname,
+                "is_inhouse_output": is_output,
+                "is_sales_presentable": is_output,
+                "asset_role": asset_role,
+                "exclusion_reason": excl_reason,
+                "document_revision": doc_rev,
+                "arch_priority": compute_arch_priority(fname, body_text[:10000]),
+                "usages": usages,
+                "methods": methods,
+                "disciplines": disciplines,
+                "tasks": tasks,
+                "usage": ", ".join(usages),
+                "method_type": ", ".join(methods),
+                "discipline": ", ".join(disciplines),
+                "task_type": ", ".join(tasks),
+                "media_type": media_type,
+                "slide_count": len(slide_records) if is_output else 0,
+                "quantity_row_count": len(quantity_records) if is_output else 0,
+                "category": "[{0}] 용도:{1} | 공법:{2} | 공종:{3} | 업무:{4}".format(
+                    proj_name, "/".join(usages), "/".join(methods), "/".join(disciplines), "/".join(tasks)
+                ),
+                "software_version": ext_low.lstrip(".").upper() or "FILE",
+                "size_mb": size_mb,
+                "modified_at": mtime_str,
+                "server_path": full_path,
+                "source_path": full_path,
+                "rel_folder": rel_folder,
+                "rel_path": rel_path,
+                "content_preview": content_summary,
+                "description": "[{0} | {1}] {2}".format(
+                    "사내아웃풋" if is_output else "기준지침", proj_name, content_summary[:80]
+                ),
+                "drive_link": full_path,
+            }
+            all_catalog_items.append(item)
+            if is_output:
+                showcase_output_items.append(item)
+
+    showcase_output_items.sort(key=lambda x: (x.get("project_name", ""), -x.get("arch_priority", 0), x.get("rel_path", "")))
+    all_slides.sort(key=lambda x: (x.get("project_name", ""), -x.get("arch_priority", 0), x.get("rel_path", ""), int(x.get("page_num", 1))))
+    all_quantities.sort(key=lambda x: (x.get("project_name", ""), x.get("rel_path", ""), x.get("sheet_name", ""), int(x.get("row_num", 0))))
+
+    cat_path = os.path.join(idx_dir, "showcase_catalog.json")
+    sld_path = os.path.join(idx_dir, "showcase_slides_index.json")
+    qty_path = os.path.join(idx_dir, "showcase_quantities_index.json")
+    excl_path = os.path.join(idx_dir, "excluded_audit_log.json")
+
+    with open(cat_path, "w", encoding="utf-8") as f:
+        json.dump(showcase_output_items, f, indent=2, ensure_ascii=False)
+    with open(sld_path, "w", encoding="utf-8") as f:
+        json.dump(all_slides, f, indent=2, ensure_ascii=False)
+    with open(qty_path, "w", encoding="utf-8") as f:
+        json.dump(all_quantities, f, indent=2, ensure_ascii=False)
+    with open(excl_path, "w", encoding="utf-8") as f:
+        json.dump(excluded_report, f, indent=2, ensure_ascii=False)
+
+    return {
+        "catalog": showcase_output_items,
+        "all_catalog": all_catalog_items,
+        "slides": all_slides,
+        "quantities": all_quantities,
+        "excluded": excluded_report,
+        "index_dir": idx_dir,
+    }
+
+
 def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
-    """
-    [완전 증분 스캔(Incremental Scan) 엔진 탑재 동기화 파이프라인]
-    - sync_manifest_cache.json을 통해 이전 스캔 시점의 (수정일시 + 파일크기 + 보관폴더)를 대조합니다.
-    - 변경이 없는 기존 파일은 무거운 PDF/PPTX/XLSX 본문 파싱을 건너뛰고 0.001초 만에 캐시를 재사용합니다.
-    - 단, 새로 추가·수정된 파일이거나 이전에 'Manual_Folder 프로젝트'로 잘못 분류되었던 파일은 즉시 재분석하여 자동 교정합니다.
-    """
-    global SERVER_STORAGE_PATH, SYSTEM_INDEX_DIR, PROJECT_OUTPUT_DIR, ARCHIVE_ROOT_DIR, DOC_MARKDOWN_DIR, CHROMA_PATH, CATALOG_JSON_PATH, SLIDES_JSON_PATH, EXCEL_LEDGER_PATH, MANIFEST_CACHE_PATH, IS_SERVER_ACCESSIBLE
+    global SERVER_STORAGE_PATH, SYSTEM_INDEX_DIR, PROJECT_OUTPUT_DIR, ARCHIVE_ROOT_DIR, DOC_MARKDOWN_DIR, CHROMA_PATH, CATALOG_JSON_PATH, SLIDES_JSON_PATH, QUANTITIES_JSON_PATH, EXCEL_LEDGER_PATH, MANIFEST_CACHE_PATH, IS_SERVER_ACCESSIBLE
     (
         SERVER_STORAGE_PATH,
         SYSTEM_INDEX_DIR,
@@ -903,13 +1160,15 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
         MANIFEST_CACHE_PATH,
         IS_SERVER_ACCESSIBLE
     ) = resolve_storage_paths()
+    QUANTITIES_JSON_PATH = os.path.join(SYSTEM_INDEX_DIR, "showcase_quantities_index.json")
 
     if not IS_SERVER_ACCESSIBLE:
         print("[외부망/오프라인 모드 감지] 사내 서버에 연결할 수 없어 기존 인덱스 데이터를 보호합니다.")
-        existing_cat = [it for it in _read_existing_json_list(CATALOG_JSON_PATH) if it.get("is_inhouse_output", True)]
+        existing_cat = [it for it in _read_existing_json_list(CATALOG_JSON_PATH) if it.get("is_inhouse_output", False)]
         existing_slides = [
             s for s in _read_existing_json_list(SLIDES_JSON_PATH)
-            if s.get("is_inhouse_output", True)
+            if s.get("is_inhouse_output", False)
+            and s.get("is_sales_evidence", True)
             and not any(gk in s.get("parent_file", "").lower() for gk in GUIDELINE_EXCLUDE_KEYWORDS)
         ]
         return existing_cat, existing_slides, False
@@ -917,7 +1176,7 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
     create_recommended_server_folders()
 
     scan_target_root = ARCHIVE_ROOT_DIR if (os.path.exists(ARCHIVE_ROOT_DIR) and any(os.scandir(ARCHIVE_ROOT_DIR))) else SERVER_STORAGE_PATH
-    print("[BF 파일 분석 & 동기화 시작 (완전 증분 모드)] 마스터 스캔 경로:", scan_target_root)
+    print("[BF 파일 분석 & 동기화 시작 (1순위 현장·근거 일치 정밀 스캔 모드)] 마스터 경로:", scan_target_root)
 
     old_manifest = _load_manifest_cache()
     new_manifest = {}
@@ -927,7 +1186,9 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
     new_catalog_pairs = []
     cached_vdb_rows = []
     all_slides = []
+    all_quantities = []
     active_file_names = set()
+    expected_md_files = set()
 
     reused_cnt = 0
     analyzed_cnt = 0
@@ -941,7 +1202,6 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
             f_low = fname.lower()
             ext_low = os.path.splitext(f_low)[1]
 
-            # [보완 1] Thumbs.db, desktop.ini, 임시 파일($~), 시스템 확장자(.db, .ini, .md, .json) 완벽 제외
             if fname.startswith(("~$", ".")):
                 continue
             if f_low in EXCLUDED_SYSTEM_FILES or ext_low in EXCLUDED_SYSTEM_EXTS:
@@ -950,7 +1210,7 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
                 continue
 
             full_path = os.path.join(root, fname)
-            rel_path = os.path.relpath(full_path, SERVER_STORAGE_PATH)
+            rel_path = os.path.relpath(full_path, SERVER_STORAGE_PATH).replace("\\", "/")
             rel_folder = os.path.dirname(rel_path) or "99_bf_archive"
 
             try:
@@ -962,18 +1222,17 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
                 mtime_str = ""
 
             active_file_names.add(fname)
-            expected_md = get_expected_md_path(fname)
+            expected_md = get_expected_md_path(fname, rel_path=rel_path)
+            expected_md_files.add(os.path.basename(expected_md))
 
-            # [완전 증분 스캔 판별]
-            # 이전 매니페스트 캐시에 파일이 있고, 수정일시/크기/폴더가 일치하며,
-            # 프로젝트명이 'Manual_Folder 프로젝트' 같은 구버전 오분류가 아니고, _분석.md 파일이 존재하면 본문 파싱 생략!
             cached_entry = old_manifest.get(full_path)
             can_reuse = False
             if cached_entry:
                 c_item = cached_entry.get("item", {})
                 c_proj = c_item.get("project_name", "")
                 if (
-                    cached_entry.get("mtime_str") == mtime_str
+                    cached_entry.get("schema_version") == MANIFEST_SCHEMA_VERSION
+                    and cached_entry.get("mtime_str") == mtime_str
                     and cached_entry.get("size_mb") == size_mb
                     and cached_entry.get("rel_folder") == rel_folder
                     and c_proj not in INVALID_LEGACY_PROJECT_NAMES
@@ -985,6 +1244,7 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
                 reused_cnt += 1
                 item = cached_entry["item"]
                 slide_records = cached_entry.get("slide_records", [])
+                quantity_records = cached_entry.get("quantity_records", [])
                 vdb_row = cached_entry.get("vdb_row")
 
                 dist_path = distribute_to_project_output_folder(item, full_path)
@@ -992,6 +1252,8 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
 
                 if item.get("is_inhouse_output") and slide_records:
                     all_slides.extend(slide_records)
+                if item.get("is_inhouse_output") and quantity_records:
+                    all_quantities.extend(quantity_records)
                 if vdb_row:
                     cached_vdb_rows.append(vdb_row)
 
@@ -1000,30 +1262,38 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
                     showcase_output_items.append(item)
 
                 new_manifest[full_path] = {
+                    "schema_version": MANIFEST_SCHEMA_VERSION,
                     "mtime_str": mtime_str,
                     "size_mb": size_mb,
                     "rel_folder": rel_folder,
                     "item": item,
                     "slide_records": slide_records,
+                    "quantity_records": quantity_records,
                     "vdb_row": vdb_row
                 }
                 continue
 
-            # 신규 파일이거나 수정된 파일(또는 구버전 오분류 교정 대상)만 본문 정밀 분석 수행
             analyzed_cnt += 1
-            page_blocks, body_text, slide_records = extract_text_and_slides_from_file(full_path, rel_folder)
-            is_output = is_inhouse_output_file(rel_folder, fname, body_text[:1000])
+            page_blocks, body_text, slide_records, quantity_records, _ = extract_file_evidence(
+                full_path, rel_folder=rel_folder, rel_path=rel_path
+            )
+            is_output, asset_role, excl_reason = evaluate_file_sales_eligibility(rel_folder, fname, body_text[:1200])
 
             if is_output and slide_records:
                 all_slides.extend(slide_records)
+            if is_output and quantity_records:
+                all_quantities.extend(quantity_records)
 
             proj_name = extract_project_name(rel_folder, fname, body_text)
             default_tasks = infer_default_task_from_folder(rel_folder, is_output)
-            analysis_corpus = "{0} {1} {2}".format(rel_folder, fname, body_text[:25000])
-            usages = analyze_multi_labels(analysis_corpus, TAXONOMY_USAGE, ["일반건축"], rel_folder)
-            methods = analyze_multi_labels(analysis_corpus, TAXONOMY_METHOD, ["일반공법"], rel_folder)
-            disciplines = analyze_multi_labels(analysis_corpus, TAXONOMY_DISCIPLINE, ["RC"], rel_folder)
-            tasks = analyze_multi_labels(analysis_corpus, TAXONOMY_TASK, default_tasks, rel_folder)
+            doc_rev = extract_revision_info(fname, body_text[:1500])
+            analysis_corpus = "{0} {1} {2}".format(rel_folder, fname, body_text[:60000])
+            usages = resolve_primary_usages(rel_folder, fname, body_text[:1500], body_text, TAXONOMY_USAGE)
+            methods = analyze_multi_labels(analysis_corpus, TAXONOMY_METHOD, ["일반공법"], rel_folder, fname)
+            disciplines = analyze_multi_labels(analysis_corpus, TAXONOMY_DISCIPLINE, ["RC"], rel_folder, fname)
+            tasks = analyze_multi_labels(analysis_corpus, TAXONOMY_TASK, default_tasks, rel_folder, fname)
+            if quantity_records and "수량" not in tasks:
+                tasks = ["수량"] + tasks
             media_type = detect_media_type(ext_low)
 
             content_summary = body_text[:180].replace("\n", " ").strip() if body_text else "시각/모델 원본 자산"
@@ -1032,7 +1302,11 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
                 "project_name": proj_name,
                 "file_name": fname,
                 "is_inhouse_output": is_output,
-                "asset_role": "사내아웃풋" if is_output else "지침/표준문서",
+                "is_sales_presentable": is_output,
+                "asset_role": asset_role,
+                "exclusion_reason": excl_reason,
+                "document_revision": doc_rev,
+                "arch_priority": compute_arch_priority(fname, body_text[:10000]),
                 "usages": usages,
                 "methods": methods,
                 "disciplines": disciplines,
@@ -1043,6 +1317,7 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
                 "task_type": ", ".join(tasks),
                 "media_type": media_type,
                 "slide_count": len(slide_records) if is_output else 0,
+                "quantity_row_count": len(quantity_records) if is_output else 0,
                 "category": "[{0}] 용도:{1} | 공법:{2} | 공종:{3} | 업무:{4}".format(
                     proj_name, "/".join(usages), "/".join(methods), "/".join(disciplines), "/".join(tasks)
                 ),
@@ -1050,7 +1325,9 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
                 "size_mb": size_mb,
                 "modified_at": mtime_str,
                 "server_path": full_path,
+                "source_path": full_path,
                 "rel_folder": rel_folder,
+                "rel_path": rel_path,
                 "content_preview": content_summary,
                 "description": "[{0} | {1}] {2}".format(
                     "사내아웃풋" if is_output else "기준지침", proj_name, content_summary[:80]
@@ -1069,17 +1346,17 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
                 showcase_output_items.append(item)
 
             new_manifest[full_path] = {
+                "schema_version": MANIFEST_SCHEMA_VERSION,
                 "mtime_str": mtime_str,
                 "size_mb": size_mb,
                 "rel_folder": rel_folder,
                 "item": item,
                 "slide_records": slide_records,
+                "quantity_records": quantity_records,
                 "vdb_row": None
             }
 
-    # doc_markdown 폴더에서 삭제된 원본이나 Thumbs.db의 잔여 _분석.md 파일 자동 청소
     if os.path.exists(DOC_MARKDOWN_DIR):
-        expected_md_files = {os.path.basename(get_expected_md_path(fn)) for fn in active_file_names}
         for md_fn in os.listdir(DOC_MARKDOWN_DIR):
             if md_fn.lower().endswith(".md") and md_fn not in expected_md_files:
                 try:
@@ -1087,13 +1364,20 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
                 except Exception:
                     pass
 
+    # 건축/단위세대 우선순위(arch_priority) 기준으로 정렬하여 저장
+    showcase_output_items.sort(key=lambda x: x.get("arch_priority", 0), reverse=True)
+    all_slides.sort(key=lambda x: (x.get("arch_priority", 0), -x.get("page_num", 1)), reverse=True)
+    all_quantities.sort(key=lambda x: (x.get("project_name", ""), x.get("rel_path", ""), x.get("sheet_name", ""), int(x.get("row_num", 0))))
+
     with open(CATALOG_JSON_PATH, "w", encoding="utf-8") as f:
         json.dump(showcase_output_items, f, indent=2, ensure_ascii=False)
 
     with open(SLIDES_JSON_PATH, "w", encoding="utf-8") as f:
         json.dump(all_slides, f, indent=2, ensure_ascii=False)
 
-    # 신규/변경 문서만 청크 분할 및 ChromaDB 적재 후 기존 캐시 통계와 병합
+    with open(QUANTITIES_JSON_PATH, "w", encoding="utf-8") as f:
+        json.dump(all_quantities, f, indent=2, ensure_ascii=False)
+
     vdb_summary_rows, new_vdb_map = ingest_and_summarize_chunks(
         new_catalog_pairs, cached_vdb_rows, active_file_names
     )
@@ -1104,7 +1388,9 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
 
     _save_manifest_cache(new_manifest)
 
-    print("[증분 분석 요약] 기존 캐시 재사용(초고속 통과): {0}건 / 신규·변경 정밀 분석: {1}건".format(reused_cnt, analyzed_cnt))
+    print("[증분 분석 요약] 기존 캐시 재사용(초고속 통과): {0}건 / 신규·변경 정밀 분석: {1}건 / 수량행: {2}건".format(
+        reused_cnt, analyzed_cnt, len(all_quantities)
+    ))
 
     export_excel_management_ledger(all_catalog_items, vdb_summary_rows)
 
@@ -1152,28 +1438,49 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
     return showcase_output_items, all_slides, sheet_updated
 
 
+def _resolve_active_index_paths():
+    _, idx_dir, _, _, _, _, cat_json, sld_json, _, _, is_ok = resolve_storage_paths()
+    qty_json = os.path.join(idx_dir, "showcase_quantities_index.json")
+    return cat_json, sld_json, qty_json, is_ok
+
+
 def load_showcase_catalog():
-    if os.path.exists(CATALOG_JSON_PATH):
-        data = _read_existing_json_list(CATALOG_JSON_PATH)
-        return [it for it in data if it.get("is_inhouse_output", True)]
-    if not IS_SERVER_ACCESSIBLE:
+    cat_json, _, _, is_ok = _resolve_active_index_paths()
+    if os.path.exists(cat_json):
+        data = _read_existing_json_list(cat_json)
+        return [it for it in data if it.get("is_inhouse_output", False) and it.get("is_sales_presentable", True)]
+    if not is_ok:
         return []
     items, _, _ = scan_hybrid_server_and_update(sync_sheets=False, ingest_new_docs=False)
     return items
 
 
 def load_showcase_slides():
-    if os.path.exists(SLIDES_JSON_PATH):
-        data = _read_existing_json_list(SLIDES_JSON_PATH)
+    _, sld_json, _, _ = _resolve_active_index_paths()
+    if os.path.exists(sld_json):
+        data = _read_existing_json_list(sld_json)
         return [
             s for s in data
-            if s.get("is_inhouse_output", True)
+            if s.get("is_inhouse_output", False)
+            and s.get("is_sales_evidence", True)
             and not any(gk in s.get("parent_file", "").lower() for gk in GUIDELINE_EXCLUDE_KEYWORDS)
         ]
     return []
 
 
+def load_showcase_quantities():
+    _, _, qty_json, _ = _resolve_active_index_paths()
+    if os.path.exists(qty_json):
+        data = _read_existing_json_list(qty_json)
+        return [
+            q for q in data
+            if q.get("is_inhouse_output", False)
+            and q.get("is_sales_evidence", True)
+        ]
+    return []
+
+
 if __name__ == "__main__":
-    print("BF 파일 분석 & 동기화 실행 중 (완전 증분 스캔 + Thumbs.db 제외 + 프로젝트명 정밀 보정)...")
+    print("BF 파일 분석 & 동기화 실행 중 (전체 페이지 + 단위세대 정밀 인식 + 증분 스캔)...")
     items, slides, ok = scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True)
     print("[완료] 사내 산출물 파일: {0}개 | 실시간 추출 장표: {1}장 | 시트 반영: {2}".format(len(items), len(slides), ok))

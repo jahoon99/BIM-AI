@@ -1,4 +1,4 @@
-﻿import os
+import os
 import io
 import re
 import stat
@@ -8,6 +8,7 @@ import json
 import shutil
 import datetime
 import tempfile
+import threading
 import urllib.request
 import urllib.error
 from dotenv import load_dotenv
@@ -87,22 +88,26 @@ os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
 if RAW_SERVER_PATH and _check_server_accessible(RAW_SERVER_PATH):
     SERVER_STORAGE_PATH = RAW_SERVER_PATH
     SYSTEM_INDEX_DIR = os.path.join(SERVER_STORAGE_PATH, "00_시스템인덱스")
-    ARCHIVE_MASTER_DIR = os.path.join(SERVER_STORAGE_PATH, "99_bf_archive")
+    QA_MD_ARCHIVE_DIR = os.path.join(SYSTEM_INDEX_DIR, "qa_answer_logs")
     os.makedirs(SYSTEM_INDEX_DIR, exist_ok=True)
+    os.makedirs(QA_MD_ARCHIVE_DIR, exist_ok=True)
     MASTER_CHROMA_PATH = RAW_CHROMA_PATH or os.path.join(SYSTEM_INDEX_DIR, "chroma_db")
     CATALOG_JSON_PATH = os.path.join(SYSTEM_INDEX_DIR, "showcase_catalog.json")
     SLIDES_JSON_PATH = os.path.join(SYSTEM_INDEX_DIR, "showcase_slides_index.json")
+    MANIFEST_CACHE_PATH = os.path.join(SYSTEM_INDEX_DIR, "sync_manifest_cache.json")
     EXCEL_LEDGER_PATH = os.path.join(SYSTEM_INDEX_DIR, "BF_파일및벡터DB_관리대장.xlsx")
 else:
     FALLBACK_TEMP_ROOT = os.path.join(tempfile.gettempdir(), "BIM_AI_Offline_Cache")
-    SYSTEM_INDEX_DIR = os.path.join(FALLBACK_TEMP_ROOT, "00_시스템인덱스")
-    ARCHIVE_MASTER_DIR = os.path.join(FALLBACK_TEMP_ROOT, "99_bf_archive")
-    os.makedirs(SYSTEM_INDEX_DIR, exist_ok=True)
+    QA_MD_ARCHIVE_DIR = os.path.join(FALLBACK_TEMP_ROOT, "qa_answer_logs")
+    os.makedirs(FALLBACK_TEMP_ROOT, exist_ok=True)
+    os.makedirs(QA_MD_ARCHIVE_DIR, exist_ok=True)
     SERVER_STORAGE_PATH = RAW_SERVER_PATH or FALLBACK_TEMP_ROOT
-    MASTER_CHROMA_PATH = os.path.join(SYSTEM_INDEX_DIR, "chroma_db")
-    CATALOG_JSON_PATH = os.path.join(SYSTEM_INDEX_DIR, "showcase_catalog.json")
-    SLIDES_JSON_PATH = os.path.join(SYSTEM_INDEX_DIR, "showcase_slides_index.json")
-    EXCEL_LEDGER_PATH = os.path.join(SYSTEM_INDEX_DIR, "BF_파일및벡터DB_관리대장.xlsx")
+    SYSTEM_INDEX_DIR = FALLBACK_TEMP_ROOT
+    MASTER_CHROMA_PATH = os.path.join(FALLBACK_TEMP_ROOT, "chroma_db")
+    CATALOG_JSON_PATH = os.path.join(FALLBACK_TEMP_ROOT, "showcase_catalog.json")
+    SLIDES_JSON_PATH = os.path.join(FALLBACK_TEMP_ROOT, "showcase_slides_index.json")
+    MANIFEST_CACHE_PATH = os.path.join(FALLBACK_TEMP_ROOT, "sync_manifest_cache.json")
+    EXCEL_LEDGER_PATH = os.path.join(FALLBACK_TEMP_ROOT, "BF_파일및벡터DB_관리대장.xlsx")
 
 BRIDGE_DIR = os.path.join(BASE_DIR, "bridge")
 os.makedirs(BRIDGE_DIR, exist_ok=True)
@@ -141,7 +146,9 @@ BIM_SYNONYM_DICT = {
     "템플릿": ["template", "rte", "세팅", "표준", "초기세팅"],
     "패밀리": ["family", "rfa", "라이브러리", "객체"],
     "조달청": ["발주처", "지침", "표준공사코드", "공간분류코드"],
-    "lh": ["공동주택", "실무요령", "지침"],
+    "lh": ["공동주택", "실무요령", "지침", "단위세대"],
+    "공동주택": ["아파트", "단위세대", "세대", "주동", "기준층", "주택재개발", "정비사업"],
+    "단위세대": ["세대평면", "공동주택", "아파트", "주동", "기준층", "확장형", "발코니", "수장"],
     "탑다운": ["top-down", "역타", "역타공법", "가시설", "흙막이"],
     "순타": ["순타공법", "오픈컷"],
     "레벨": ["level", "층고", "높이"],
@@ -157,6 +164,7 @@ STOPWORDS_KO = {
 }
 
 _EMBED_QUOTA_COOLDOWN_UNTIL = 0.0
+_LOG_LOCK = threading.Lock()
 
 llm = ChatGoogleGenerativeAI(
     model="gemini-3.8-flash",
@@ -175,17 +183,6 @@ def _unlock_folder_permissions(folder_p):
         os.chmod(folder_p, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
     except Exception:
         pass
-    for root, dirs, files in os.walk(folder_p):
-        for d in dirs:
-            try:
-                os.chmod(os.path.join(root, d), stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-            except Exception:
-                pass
-        for fn in files:
-            try:
-                os.chmod(os.path.join(root, fn), stat.S_IWRITE | stat.S_IREAD)
-            except Exception:
-                pass
 
 
 def _copy_unlocked_files(src_dir, dst_dir):
@@ -217,7 +214,7 @@ def init_safe_chroma_client():
         col = client.get_or_create_collection(name="bim_manuals", metadata={"hnsw:space": "cosine"})
         return client, col, target_path
     except Exception as e1:
-        print("[ChromaDB 네트워크 동시접속 캐시 가동] 사내 서버 DB 잠금 감지 ({0}) -> 시스템 임시 캐시로 연결합니다.".format(e1))
+        print("[ChromaDB 네트워크 동시접속 캐시 가동] 사내 서버 DB 잠금 감지 ({0}) -> 시스템 임시 캐시 연결".format(e1))
 
     temp_cache_path = os.path.join(tempfile.gettempdir(), "BIM_AI_Chroma_Runtime_Cache")
     try:
@@ -245,6 +242,14 @@ _SHEET_CACHE = {
     "data": None,
     "last_fetched": 0
 }
+_MANUAL_LIST_CACHE = {
+    "names": None,
+    "last_fetched": 0
+}
+_FILE_INDEX_MAP_CACHE = {
+    "map": None,
+    "last_fetched": 0
+}
 CACHE_TTL_SECONDS = 600
 
 
@@ -259,8 +264,7 @@ def get_worksheet_safe():
         sh = gc.open_by_key(SHEET_ID)
         worksheet = sh.get_worksheet(0)
         return worksheet
-    except Exception as e:
-        print("[시트 인증 경고] 사내 서버 카탈로그 모드로 작동합니다:", e)
+    except Exception:
         return None
 
 
@@ -290,60 +294,88 @@ def extract_keywords_fast_local(query):
     return keywords if keywords else raw_words
 
 
-def find_referenced_server_file_paths(ai_answer_text, manual_ctx="", file_ctx="", max_files=6):
-    """
-    [웹 & 슬랙 즉시 다운로드 지원]
-    AI 답변 또는 참조 컨텍스트에 등장한 사내 서버 원본 파일(.pdf, .xlsx, .xls, .csv, .docx, .pptx, .txt 등)의
-    실제 사내 서버 경로 리스트 [(파일명, 전체경로), ...]를 반환합니다.
-    """
-    search_root = ARCHIVE_MASTER_DIR if os.path.exists(ARCHIVE_MASTER_DIR) else SERVER_STORAGE_PATH
-    if not os.path.exists(search_root):
-        return []
+def _get_fast_file_path_map(force_refresh=False):
+    now = time.time()
+    if not force_refresh and _FILE_INDEX_MAP_CACHE["map"] is not None and (now - _FILE_INDEX_MAP_CACHE["last_fetched"] < CACHE_TTL_SECONDS):
+        return _FILE_INDEX_MAP_CACHE["map"]
 
-    combined_text = "{0}\n{1}\n{2}".format(ai_answer_text or "", manual_ctx or "", file_ctx or "").lower()
-    ans_only_low = (ai_answer_text or "").lower()
+    file_map = {}
     allowed_exts = {".pdf", ".xlsx", ".xls", ".csv", ".docx", ".pptx", ".txt", ".rfa", ".rte"}
 
-    matched_primary = []
-    matched_secondary = []
+    if os.path.exists(MANIFEST_CACHE_PATH):
+        try:
+            with open(MANIFEST_CACHE_PATH, "r", encoding="utf-8") as f:
+                m_data = json.load(f)
+            if isinstance(m_data, dict):
+                for full_p, entry in m_data.items():
+                    it = entry.get("item", {})
+                    fn = it.get("file_name") or os.path.basename(full_p)
+                    ext_low = os.path.splitext(fn)[1].lower()
+                    if ext_low in allowed_exts and "관리대장" not in fn:
+                        file_map[fn] = full_p
+        except Exception:
+            pass
+
+    if os.path.exists(CATALOG_JSON_PATH):
+        try:
+            with open(CATALOG_JSON_PATH, "r", encoding="utf-8") as f:
+                c_data = json.load(f)
+            if isinstance(c_data, list):
+                for it in c_data:
+                    fn = it.get("file_name", "")
+                    sp = it.get("server_path") or it.get("drive_link", "")
+                    ext_low = os.path.splitext(fn)[1].lower()
+                    if fn and sp and ext_low in allowed_exts and fn not in file_map:
+                        file_map[fn] = sp
+        except Exception:
+            pass
+
+    if not file_map:
+        col = get_collection()
+        if col is not None:
+            try:
+                data = col.get(include=["metadatas"])
+                for m in data.get("metadatas", []):
+                    if m and m.get("file_name") and m.get("drive_link"):
+                        fn = m["file_name"]
+                        ext_low = os.path.splitext(fn)[1].lower()
+                        if ext_low in allowed_exts and not fn.lower().endswith(".md"):
+                            file_map[fn] = m["drive_link"]
+            except Exception:
+                pass
+
+    _FILE_INDEX_MAP_CACHE["map"] = file_map
+    _FILE_INDEX_MAP_CACHE["last_fetched"] = now
+    return file_map
+
+
+def find_referenced_server_files(text_to_scan, max_files=5):
+    if not text_to_scan:
+        return []
+
+    scan_low = text_to_scan.lower()
+    file_map = _get_fast_file_path_map()
+    matched_files = []
     seen_names = set()
 
-    for root, dirs, files in os.walk(search_root):
-        dirs[:] = [d for d in dirs if d not in {"00_시스템인덱스", "01_프로젝트_산출물", "chroma_db"} and not d.startswith(".")]
-        for fname in files:
-            if fname.startswith(("~$", ".")) or "관리대장" in fname:
-                continue
-            ext_low = os.path.splitext(fname)[1].lower()
-            if ext_low not in allowed_exts:
-                continue
-            f_low = fname.lower()
-            if f_low in seen_names:
-                continue
-            stem_low = os.path.splitext(f_low)[0]
-            full_p = os.path.join(root, fname)
+    for fname, full_p in file_map.items():
+        if len(matched_files) >= max_files:
+            break
+        stem_low = os.path.splitext(fname)[0].lower()
+        if fname.lower() in scan_low or (len(stem_low) >= 4 and stem_low in scan_low):
+            if fname.lower() not in seen_names and os.path.exists(full_p):
+                matched_files.append((fname, full_p))
+                seen_names.add(fname.lower())
 
-            if f_low in ans_only_low or (len(stem_low) >= 4 and stem_low in ans_only_low):
-                matched_primary.append((fname, full_p))
-                seen_names.add(f_low)
-            elif f_low in combined_text or (len(stem_low) >= 4 and stem_low in combined_text):
-                matched_secondary.append((fname, full_p))
-                seen_names.add(f_low)
-
-    results = (matched_primary + matched_secondary)[:max_files]
-    return results
+    return matched_files
 
 
 def download_referenced_excel_files(ai_answer_text, max_files=3):
-    """
-    [슬랙 봇 파일 즉시 첨부 지원 (하위 호환 함수명 유지)]
-    엑셀(.xlsx, .csv)뿐만 아니라 AI 답변에서 참조된 PDF 지침서, 검토보고서, 워드/PPT 문서까지
-    사내 서버에서 읽어 슬랙 첨부용 바이트 리스트 [(파일명, bytes), ...]로 반환합니다.
-    """
-    matched_paths = find_referenced_server_file_paths(ai_answer_text, max_files=max_files)
+    matched = find_referenced_server_files(ai_answer_text, max_files=max_files)
     downloaded = []
-    for fname, full_p in matched_paths:
+    for fname, full_p in matched:
         try:
-            if os.path.exists(full_p) and os.path.getsize(full_p) <= 25 * 1024 * 1024:
+            if os.path.getsize(full_p) <= 25 * 1024 * 1024:
                 with open(full_p, "rb") as f:
                     downloaded.append((fname, f.read()))
         except Exception:
@@ -351,54 +383,249 @@ def download_referenced_excel_files(ai_answer_text, max_files=3):
     return downloaded
 
 
-def log_ai_search_history(channel_name, user_query, ai_answer, ref_files_list):
-    """
-    [AI 지식 검색 내역 RDB 자동 누적]
-    웹 대시보드 또는 슬랙에서 수행한 AI 지식 검색 내역을
-    1) 구글 시트 3번째 탭(03_AI검색_이력로그)
-    2) 사내 서버 통합관리대장 엑셀(BF_파일및벡터DB_관리대장.xlsx의 03_AI검색_이력로그 시트)
-    양쪽에 실시간으로 누적 기록합니다.
-    """
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    clean_ans = re.sub(r'\s+', ' ', (ai_answer or "")).strip()[:300]
-    ref_names_str = ", ".join([r[0] for r in (ref_files_list or [])]) or "일반지식"
-    log_row = [now_str, channel_name, (user_query or "")[:250], clean_ans, ref_names_str]
+def extract_one_line_conclusion(ai_answer):
+    if not ai_answer:
+        return ""
+    text = str(ai_answer)
+    m = re.search(r"■\s*1\.\s*한\s*줄\s*핵심\s*결론\s*\n+([^\n■]+)", text)
+    if m:
+        line = m.group(1).strip()
+    else:
+        lines = [
+            ln.strip() for ln in text.splitlines()
+            if ln.strip() and not ln.strip().startswith("■") and not ln.strip().startswith("---")
+        ]
+        line = lines[0] if lines else text[:180]
+    line = re.sub(r"[\*`#>]+", "", line)
+    line = re.sub(r"\s+", " ", line).strip()
+    return line[:220]
 
-    # 1. 사내 서버 엑셀 통합관리대장 3번째 시트에 추가
-    if os.path.exists(EXCEL_LEDGER_PATH):
-        try:
-            import openpyxl
-            wb = openpyxl.load_workbook(EXCEL_LEDGER_PATH)
-            if "03_AI검색_이력로그" in wb.sheetnames:
-                ws3 = wb["03_AI검색_이력로그"]
-            else:
-                ws3 = wb.create_sheet(title="03_AI검색_이력로그")
-                ws3.append(["검색일시", "접속채널", "사용자_질문내용", "AI_핵심답변요약", "참조된_사내파일목록"])
-            ws3.append(log_row)
-            wb.save(EXCEL_LEDGER_PATH)
-        except Exception:
-            pass
 
-    # 2. 구글 시트 3번째 탭(03_AI검색_이력로그)에 추가
+def save_qa_answer_markdown_file(now_str, user_query, ai_answer, ref_file_names):
+    """
+    [J열: 답변 전문(.md) 파일 링크 자동 생성기]
+    질문에 대한 AI 답변 전문을 00_시스템인덱스/qa_answer_logs 폴더에 .md 파일로 자동 저장하고
+    J열에 기록할 파일 경로를 반환합니다.
+    """
     try:
-        ws_first = get_worksheet_safe()
-        if ws_first is not None and sh is not None:
-            try:
-                ws_log = sh.worksheet("03_AI검색_이력로그")
-            except Exception:
-                try:
-                    ws_log = sh.get_worksheet(2)
-                except Exception:
-                    ws_log = sh.add_worksheet(title="03_AI검색_이력로그", rows="2000", cols="8")
-                    ws_log.append_row(["검색일시", "접속채널", "사용자_질문내용", "AI_핵심답변요약", "참조된_사내파일목록"])
-            if ws_log is not None:
-                ws_log.append_row(log_row)
+        os.makedirs(QA_MD_ARCHIVE_DIR, exist_ok=True)
+        ts_compact = re.sub(r"[^0-9]", "", now_str)[:14]
+        q_short = re.sub(r'[\\/:*?"<>|\s]+', '_', (user_query or "질문").strip())[:28].strip("_")
+        md_fname = "QA_{0}_{1}.md".format(ts_compact, q_short or "답변")
+        md_full_path = os.path.join(QA_MD_ARCHIVE_DIR, md_fname)
+
+        md_content = [
+            "# BF AI 지식 어시스턴트 답변 전문",
+            "- **질문 일시:** {0}".format(now_str),
+            "- **질문 원문:** {0}".format(user_query),
+            "- **참조된 사내 문서/파일:** {0}".format(", ".join(ref_file_names) if ref_file_names else "사내 표준 지침"),
+            "",
+            "---",
+            "",
+            str(ai_answer or "")
+        ]
+        with open(md_full_path, "w", encoding="utf-8-sig") as f:
+            f.write("\n".join(md_content))
+        return md_full_path
     except Exception:
-        pass
+        return ""
+
+
+def apply_clip_height_and_note(sh_obj, ws_log, row_index, full_answer_note=""):
+    """
+    [구글 시트 CLIP(텍스트 자르기) + 행 높이 21px 고정 + H열 마우스 오버 전문 팝업(Note) 삽입]
+    """
+    try:
+        sheet_gid = ws_log.id
+        requests_list = [
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": sheet_gid,
+                        "startRowIndex": 1
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "wrapStrategy": "CLIP",
+                            "verticalAlignment": "MIDDLE"
+                        }
+                    },
+                    "fields": "userEnteredFormat(wrapStrategy,verticalAlignment)"
+                }
+            },
+            {
+                "updateDimensionProperties": {
+                    "range": {
+                        "sheetId": sheet_gid,
+                        "dimension": "ROWS",
+                        "startIndex": 1,
+                        "endIndex": max(1000, row_index + 50)
+                    },
+                    "properties": {
+                        "pixelSize": 21
+                    },
+                    "fields": "pixelSize"
+                }
+            }
+        ]
+
+        # H열(column index 7)에 마우스를 올리면 답변 전문이 팝업되도록 셀 메모(Note) 삽입
+        if row_index >= 2 and full_answer_note:
+            requests_list.append({
+                "updateCells": {
+                    "range": {
+                        "sheetId": sheet_gid,
+                        "startRowIndex": row_index - 1,
+                        "endRowIndex": row_index,
+                        "startColumnIndex": 7,
+                        "endColumnIndex": 8
+                    },
+                    "rows": [
+                        {
+                            "values": [
+                                {
+                                    "note": str(full_answer_note)[:4000]
+                                }
+                            ]
+                        }
+                    ],
+                    "fields": "note"
+                }
+            })
+
+        sh_obj.batch_update({"requests": requests_list})
+    except Exception as e:
+        print("[구글 시트 서식/메모 적용 안내]:", e)
+
+
+def _find_qa_log_worksheet(sh_obj):
+    all_ws = sh_obj.worksheets()
+    for w in all_ws:
+        t_low = w.title.lower()
+        if any(k in t_low for k in ["질문", "로그", "이력", "검색", "log", "history", "qa"]):
+            return w
+    for w in all_ws[1:]:
+        try:
+            row1 = w.row_values(1)
+            if row1 and ("일시" in str(row1[0]) or "검색일시" in str(row1[0])):
+                return w
+        except Exception:
+            continue
+    if len(all_ws) >= 3:
+        return all_ws[2]
+    ws_new = sh_obj.add_worksheet(title="03_AI검색_이력로그", rows="2000", cols="12")
+    ws_new.append_row([
+        "일시", "실행 채널 (채널명/ID)", "요청자 (이름/ID)", "작업 유형",
+        "적용 분류 필터", "지정 참조 문서", "질문 원문 (한줄표시)",
+        "AI 한줄 결론 (마우스 올리면 전문 팝업)", "참조된 사내 문서/파일", "답변 전문(.md) 파일 링크"
+    ])
+    return ws_new
+
+
+def _async_log_worker(row_10cols, full_ai_answer):
+    """
+    [10열(A~J) 스키마 완벽 기록 워커]
+    A: 일시
+    B: 실행 채널 (채널명/ID)
+    C: 요청자 (이름/ID)
+    D: 작업 유형
+    E: 적용 분류 필터
+    F: 지정 참조 문서
+    G: 질문 원문 (한줄표시)
+    H: AI 한줄 결론 (마우스 올리면 전문 팝업 -> 셀 Note 자동 삽입)
+    I: 참조된 사내 문서/파일
+    J: 답변 전문(.md) 파일 링크
+    """
+    with _LOG_LOCK:
+        # 1) 사내 서버 통합관리대장 엑셀(03_AI검색_이력로그) 10열 기록
+        if os.path.exists(EXCEL_LEDGER_PATH):
+            try:
+                import openpyxl
+                from openpyxl.styles import Alignment
+                wb = openpyxl.load_workbook(EXCEL_LEDGER_PATH)
+                if "03_AI검색_이력로그" in wb.sheetnames:
+                    ws3 = wb["03_AI검색_이력로그"]
+                else:
+                    ws3 = wb.create_sheet(title="03_AI검색_이력로그")
+                    ws3.append([
+                        "일시", "실행 채널 (채널명/ID)", "요청자 (이름/ID)", "작업 유형",
+                        "적용 분류 필터", "지정 참조 문서", "질문 원문 (한줄표시)",
+                        "AI 한줄 결론 (마우스 올리면 전문 팝업)", "참조된 사내 문서/파일", "답변 전문(.md) 파일 링크"
+                    ])
+                ws3.append(row_10cols)
+                last_r = ws3.max_row
+                ws3.row_dimensions[last_r].height = 18
+                for cell in ws3[last_r]:
+                    cell.alignment = Alignment(wrap_text=False, vertical="center")
+                wb.save(EXCEL_LEDGER_PATH)
+            except Exception:
+                pass
+
+        # 2) 구글 시트 질문로그 탭에 10열(A~J) 기록 + H열 전문 팝업(Note) + CLIP/21px 적용
+        try:
+            if CRED_PATH and os.path.exists(CRED_PATH) and SHEET_ID:
+                gc_client = gspread.service_account(filename=CRED_PATH)
+                sh_obj = gc_client.open_by_key(SHEET_ID)
+                ws_log = _find_qa_log_worksheet(sh_obj)
+                if ws_log is not None:
+                    ws_log.append_row(row_10cols, value_input_option="RAW")
+                    new_row_idx = len(ws_log.col_values(1))
+                    apply_clip_height_and_note(sh_obj, ws_log, new_row_idx, full_answer_note=full_ai_answer)
+        except Exception as e:
+            print("[구글 시트 10열 질문로그 기록 오류]:", e)
+
+
+def log_qa_history_to_sheet_and_excel(
+    user_query,
+    ai_answer,
+    ref_file_names=None,
+    channel="웹포털 (Web_UI)",
+    requester="웹사용자 (Web_User)",
+    task_type="AI 자동 통합 검색",
+    applied_filter="전체 분류",
+    target_manuals_str="전체 자동 분석"
+):
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    one_line_query = re.sub(r"\s+", " ", (user_query or "")).strip()
+    one_line_conclusion = extract_one_line_conclusion(ai_answer)
+
+    # F열: 사용자가 직접 지정한 참조 문서 (미지정 시 '전체 자동 분석')
+    f_col_specified = re.sub(r"\s+", " ", str(target_manuals_str or "전체 자동 분석")).strip()
+
+    # I열: AI가 실제로 참조하여 답변에 활용한 사내 서버 문서/산출물 파일명 목록
+    ref_list = list(ref_file_names) if ref_file_names else []
+    if not ref_list and ai_answer:
+        matched_tuples = find_referenced_server_files(ai_answer, max_files=5)
+        ref_list = [t[0] for t in matched_tuples]
+    i_col_referenced = ", ".join(ref_list) if ref_list else "사내 표준 지침서 자동 참조"
+    i_col_referenced = re.sub(r"\s+", " ", i_col_referenced).strip()
+
+    # J열: 답변 전문(.md) 파일 저장 및 경로/링크 생성
+    j_col_md_link = save_qa_answer_markdown_file(now_str, one_line_query, ai_answer, ref_list)
+
+    row_10cols = [
+        now_str,                                  # A열: 일시
+        str(channel or "웹포털"),                 # B열: 실행 채널 (채널명/ID)
+        str(requester or "사내사용자"),           # C열: 요청자 (이름/ID)
+        str(task_type or "AI 자동 통합 검색"),    # D열: 작업 유형
+        str(applied_filter or "전체 분류"),       # E열: 적용 분류 필터
+        f_col_specified,                          # F열: 지정 참조 문서
+        one_line_query,                           # G열: 질문 원문 (한줄표시)
+        one_line_conclusion,                      # H열: AI 한줄 결론 (마우스 올리면 전문 팝업)
+        i_col_referenced,                         # I열: 참조된 사내 문서/파일
+        j_col_md_link                             # J열: 답변 전문(.md) 파일 링크
+    ]
+
+    t = threading.Thread(target=_async_log_worker, args=(row_10cols, str(ai_answer or "")), daemon=True)
+    t.start()
 
 
 def get_cached_sheet_records(force_refresh=False):
     current_time = time.time()
+    if force_refresh:
+        _MANUAL_LIST_CACHE["names"] = None
+        _FILE_INDEX_MAP_CACHE["map"] = None
+
     if force_refresh or _SHEET_CACHE["data"] is None or (current_time - _SHEET_CACHE["last_fetched"] > CACHE_TTL_SECONDS):
         records = []
         if os.path.exists(CATALOG_JSON_PATH):
@@ -421,42 +648,35 @@ def get_cached_sheet_records(force_refresh=False):
     return _SHEET_CACHE["data"]
 
 
-def get_indexed_manual_list():
-    col = get_collection()
+def get_indexed_manual_list(force_refresh=False):
+    now = time.time()
+    if not force_refresh and _MANUAL_LIST_CACHE["names"] is not None and (now - _MANUAL_LIST_CACHE["last_fetched"] < CACHE_TTL_SECONDS):
+        return _MANUAL_LIST_CACHE["names"]
+
     names = set()
-    if col:
-        try:
-            data = col.get(include=["metadatas"])
-            for m in data.get("metadatas", []):
-                if m and m.get("file_name"):
-                    names.add(m.get("file_name"))
-        except Exception:
-            pass
-    if os.path.exists(CATALOG_JSON_PATH):
-        try:
-            with open(CATALOG_JSON_PATH, "r", encoding="utf-8") as f:
-                for it in json.load(f):
-                    if it.get("file_name"):
-                        names.add(it.get("file_name"))
-        except Exception:
-            pass
-    return sorted(list(names))
+    file_map = _get_fast_file_path_map(force_refresh=force_refresh)
+    for fn in file_map.keys():
+        names.add(fn)
+
+    if not names:
+        col = get_collection()
+        if col:
+            try:
+                data = col.get(include=["metadatas"])
+                for m in data.get("metadatas", []):
+                    if m and m.get("file_name"):
+                        names.add(m.get("file_name"))
+            except Exception:
+                pass
+
+    sorted_names = sorted(list(names))
+    _MANUAL_LIST_CACHE["names"] = sorted_names
+    _MANUAL_LIST_CACHE["last_fetched"] = now
+    return sorted_names
 
 
 def get_indexed_categories():
-    col = get_collection()
-    db_cats = set()
-    if col:
-        try:
-            data = col.get(include=["metadatas"])
-            db_cats = {m.get("doc_category") for m in data.get("metadatas", []) if m and m.get("doc_category")}
-        except Exception:
-            pass
-    merged = list(DEFAULT_9_CATEGORIES)
-    for c in sorted(list(db_cats)):
-        if c not in merged:
-            merged.append(c)
-    return merged
+    return list(DEFAULT_9_CATEGORIES)
 
 
 def get_vector_db_status():
@@ -793,13 +1013,24 @@ def search_bim_files(query):
             f.get("file_name"),
             f.get("category"),
             f.get("description"),
-            f.get("server_path") or f.get("drive_link")
+            f.get("distributed_path") or f.get("server_path") or f.get("drive_link")
         )
         result_list.append(file_info)
     return "\n".join(result_list)
 
 
-def get_ai_response(user_query, chat_history=None, return_context=False, target_manuals=None, target_category=None, channel="Web"):
+def get_ai_response(
+    user_query,
+    chat_history=None,
+    return_context=False,
+    target_manuals=None,
+    target_category=None,
+    channel="웹포털 (Web_UI)",
+    requester="웹사용자 (Web_User)",
+    task_type="AI 자동 통합 검색",
+    applied_filter="전체 분류",
+    raw_user_query=None
+):
     history_text = "이전 대화 없음"
     if chat_history:
         recent_msgs = chat_history[-6:]
@@ -825,13 +1056,13 @@ def get_ai_response(user_query, chat_history=None, return_context=False, target_
         "아래 제공된 [사내 문서/보고서 지식]과 [사내 서버 산출물 파일 목록]을 바탕으로 데이터를 축약하거나 누락하지 말고 신입사원도 바로 이해할 수 있게 명확하게 답변하세요.\n\n"
         "[핵심 작성 원칙]\n"
         "1. 발주처 지침서(조달청, LH 등)의 기준과 당사(비아이엠팩토리)가 실제 수행한 사내 프로젝트 산출물(검토보고서, 수량산출서 등)을 명확히 구분하여 설명하세요.\n"
-        "2. 어려운 전문 용어(예: 공유 매개변수, LOD, NWC, 일위대가, BOQ, 간섭체크 등)가 등장하면 괄호 안에 쉬운 부연 설명을 덧붙이세요.\n"
+        "2. 어려운 전문 용어(예: 공유 매개변수, LOD, NWC, 일위대가, BOQ, 간섭체크 등)가 등장하면 신입사원 눈높이에 맞춰 괄호 안에 쉬운 부연 설명을 덧붙이세요.\n"
         "3. 여러 항목이나 프로젝트 사례를 비교할 때는 마크다운 표(| 항목 | 내용 |)를 적극 활용하세요.\n"
         "4. 반드시 아래의 4개 섹션 제목(■ 1 ~ ■ 4)을 사용하여 답변을 구조화하세요:\n\n"
         "■ 1. 한 줄 핵심 결론\n"
         "■ 2. 상세 기준 및 프로젝트 수행 사례 정리\n"
         "■ 3. 실무 적용 진행 순서 (Step-by-Step)\n"
-        "■ 4. 관련 사내 서버 문서 및 산출물 파일 안내 (정확한 파일명 및 서버 보관 폴더 위치 명시)\n\n"
+        "■ 4. 관련 사내 서버 문서 및 산출물 파일 안내 (정확한 파일명 및 서버 보관 위치 명시)\n\n"
         "[이전 대화 기록]\n{0}\n\n"
         "현재 사용자 질문: {1}\n\n"
         "[사내 문서/보고서 지식]\n{2}\n\n"
@@ -842,16 +1073,32 @@ def get_ai_response(user_query, chat_history=None, return_context=False, target_
     content = response.content
     final_answer = "\n".join([part["text"] if isinstance(part, dict) and "text" in part else str(part) for part in content]) if isinstance(content, list) else str(content)
 
-    # 참조된 사내 서버 파일 추출 및 구글시트/엑셀 검색 로그(03_AI검색_이력로그) 자동 기록
-    ref_files = find_referenced_server_file_paths(final_answer, manual_context, file_context, max_files=6)
-    log_ai_search_history(channel, user_query, final_answer, ref_files)
+    ref_tuples = find_referenced_server_files("{0}\n{1}".format(final_answer, manual_context), max_files=5)
+    ref_names = [t[0] for t in ref_tuples]
+    target_manuals_str = ", ".join(target_manuals) if target_manuals else "전체 자동 분석"
+
+    log_qa_history_to_sheet_and_excel(
+        user_query=raw_user_query if raw_user_query else user_query,
+        ai_answer=final_answer,
+        ref_file_names=ref_names,
+        channel=channel,
+        requester=requester,
+        task_type=task_type,
+        applied_filter=applied_filter,
+        target_manuals_str=target_manuals_str
+    )
 
     if return_context:
         return final_answer, manual_context, file_context
     return final_answer
 
 
-def generate_revit_shared_param_file(user_requirement, target_manuals=None):
+def generate_revit_shared_param_file(
+    user_requirement,
+    target_manuals=None,
+    channel="웹포털 (Web_UI)",
+    requester="웹사용자 (Web_User)"
+):
     context = search_manuals("공유 매개변수 파라미터 속성 기준 {0}".format(user_requirement), top_k=8, target_manuals=target_manuals)
     prompt = (
         "당신은 Autodesk Revit 공유 매개변수(Shared Parameters) 설계 전문가입니다.\n"
@@ -895,6 +1142,17 @@ def generate_revit_shared_param_file(user_requirement, target_manuals=None):
             group_map.get(p.get("group", "기본그룹"), 1),
             p.get("description", "").replace("\t", " ")
         ))
+
+    log_qa_history_to_sheet_and_excel(
+        user_query=user_requirement,
+        ai_answer="총 {0}개 공유 매개변수(.txt) 파일 생성 완료".format(len(param_list)),
+        ref_file_names=["BF_Custom_SharedParams.txt"],
+        channel=channel,
+        requester=requester,
+        task_type="공유 매개변수(.txt) 생성",
+        applied_filter="전체 분류",
+        target_manuals_str="전체 자동 분석"
+    )
     return "\r\n".join(lines) + "\r\n", param_list
 
 
@@ -931,7 +1189,12 @@ def check_revit_connection():
         return False, "미연결"
 
 
-def generate_revit_setup_script(user_requirement, target_manuals=None):
+def generate_revit_setup_script(
+    user_requirement,
+    target_manuals=None,
+    channel="웹포털 (Web_UI)",
+    requester="웹사용자 (Web_User)"
+):
     context = search_manuals("템플릿 초기 세팅 레벨 그리드 재료 스펙 {0}".format(user_requirement), top_k=8, target_manuals=target_manuals)
     prompt = (
         "당신은 Autodesk Revit API 개발 전문가입니다.\n"
@@ -950,4 +1213,15 @@ def generate_revit_setup_script(user_requirement, target_manuals=None):
     with open(LIVE_SCRIPT_PATH, "w", encoding="utf-8-sig") as f:
         f.write(py_code)
     generate_dynamo_player_file()
+
+    log_qa_history_to_sheet_and_excel(
+        user_query=user_requirement,
+        ai_answer="Revit 자동 세팅 요약표 및 파이썬 코드(.py) 생성 완료",
+        ref_file_names=["live_setup.py"],
+        channel=channel,
+        requester=requester,
+        task_type="Revit 세팅 코드(.py) 생성",
+        applied_filter="전체 분류",
+        target_manuals_str="전체 자동 분석"
+    )
     return full_text, py_code, LIVE_SCRIPT_PATH
