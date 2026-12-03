@@ -942,7 +942,10 @@ def search_manuals(query, top_k=8, target_manuals=None, target_category=None):
                 continue
         if context_list:
             return "\n\n".join(context_list)
-        return lexical_fallback_search(col, query, top_k=top_k, effective_manuals=effective_manuals, target_category=target_category)
+        if target_manuals:
+            return lexical_fallback_search(col, query, top_k=top_k, effective_manuals=effective_manuals, target_category=target_category)
+        # 파일명 자동 매칭으로 고른 문서에서 못 찾았으면 전체 문서에서 다시 찾는다
+        effective_manuals = None
 
     try:
         results = col.query(
