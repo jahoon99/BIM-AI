@@ -12,7 +12,7 @@ import urllib.error
 from dotenv import load_dotenv
 import chromadb
 import gspread
-from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
+from langchain_google_genai import ChatGoogleGenerativeAI
 
 BASE_DIR = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 ENV_PATH = os.path.join(BASE_DIR, ".env")
@@ -213,10 +213,17 @@ def _generate_answer(prompt, on_partial=None, min_interval=1.5):
             except Exception:
                 pass
     return "".join(parts)
-embeddings = GoogleGenerativeAIEmbeddings(
-    model="models/gemini-embedding-001",
-    google_api_key=GOOGLE_API_KEY
-)
+# 질문 임베딩도 DB를 채운 것과 같은 모델을 써야 한다 (기본: 이 PC의 무료 로컬 모델)
+from data_pipeline import vector_store as _vector_store
+embeddings = _vector_store.make_embeddings(GOOGLE_API_KEY)
+
+
+def warm_up_embeddings():
+    """봇 시작 시 임베딩 모델을 미리 올려 첫 질문이 느려지지 않게 한다."""
+    try:
+        embeddings.embed_query("warm up")
+    except Exception as e:
+        print("[임베딩 모델 준비 실패]:", e)
 
 
 def init_safe_chroma_client():

@@ -3,7 +3,8 @@
 
 - 벡터DB는 네트워크 공유 폴더가 아니라 봇이 도는 PC의 로컬 디스크에 둔다.
   (ChromaDB는 네트워크 드라이브·다중 프로세스 동시 쓰기를 지원하지 않아 색인 파일이 손상될 수 있음)
-- 임베딩 한도(무료 등급)에 걸리면 의미 없는 임시 벡터를 채우지 않는다.
+- 임베딩은 기본적으로 이 PC에서 무료 공개 모델(multilingual-e5-large)로 계산한다. (EMBEDDING_PROVIDER=gemini 로 구글 API 사용 가능)
+- 구글 API 임베딩 한도(무료 등급)에 걸리면 의미 없는 임시 벡터를 채우지 않는다.
   분당 한도는 잠시 기다렸다가 재시도하고, 일일 한도는 작업을 멈춘 뒤 다음 실행 때 이어서 채운다.
 """
 import os
@@ -15,8 +16,7 @@ from dotenv import load_dotenv
 BASE_DIR = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 load_dotenv(dotenv_path=os.path.join(BASE_DIR, ".env"), override=True)
 
-COLLECTION_NAME = "bim_manuals"
-EMBEDDING_MODEL = "models/gemini-embedding-001"
+GEMINI_EMBEDDING_MODEL = "models/gemini-embedding-001"
 EMBED_BATCH_SIZE = 50
 PER_MINUTE_WAIT_SECONDS = 65
 MAX_PER_MINUTE_RETRIES = 30
@@ -47,22 +47,72 @@ def get_local_chroma_path():
     return path
 
 
+def get_embedding_provider():
+    """'local'(기본, 이 PC에서 무료 공개 모델 실행) 또는 'gemini'(구글 API, 무료 등급은 하루 약 1,000조각 한도)"""
+    val = _clean(os.getenv("EMBEDDING_PROVIDER", "")).lower()
+    return "gemini" if val == "gemini" else "local"
+
+
+def get_local_embed_model_name():
+    return _clean(os.getenv("LOCAL_EMBED_MODEL", "")) or "intfloat/multilingual-e5-large"
+
+
+def collection_name():
+    # 임베딩 모델마다 벡터 차원이 달라 같은 컬렉션에 섞을 수 없으므로 이름을 나눈다.
+    if get_embedding_provider() == "gemini":
+        return "bim_manuals"
+    return "bim_manuals_local_" + re.sub(r"[^a-z0-9]+", "_", get_local_embed_model_name().lower()).strip("_")[:40]
+
+
 def open_collection(path=None):
     import chromadb
 
     path = path or get_local_chroma_path()
     client = chromadb.PersistentClient(path=path)
-    col = client.get_or_create_collection(name=COLLECTION_NAME, metadata={"hnsw:space": "cosine"})
+    col = client.get_or_create_collection(name=collection_name(), metadata={"hnsw:space": "cosine"})
     return client, col, path
 
 
+class LocalE5Embeddings:
+    """
+    이 PC에서 돌리는 무료 다국어 임베딩 모델(fastembed, ONNX). API 한도·비용이 없고 자료가 외부로 나가지 않는다.
+    multilingual-e5 계열은 문서에 'passage: ', 질문에 'query: ' 접두어를 붙여야 성능이 나온다.
+    """
+    _models = {}
+
+    def __init__(self, model_name=None):
+        self.model_name = model_name or get_local_embed_model_name()
+
+    def _model(self):
+        if self.model_name not in LocalE5Embeddings._models:
+            from fastembed import TextEmbedding
+            cache_dir = os.path.join(os.getenv("LOCALAPPDATA") or os.path.expanduser("~"), "BIM_AI", "models")
+            os.makedirs(cache_dir, exist_ok=True)
+            os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+            LocalE5Embeddings._models[self.model_name] = TextEmbedding(self.model_name, cache_dir=cache_dir)
+        return LocalE5Embeddings._models[self.model_name]
+
+    def _prefix(self, kind):
+        return (kind + ": ") if "e5" in self.model_name.lower() else ""
+
+    def embed_documents(self, texts):
+        pre = self._prefix("passage")
+        return [v.tolist() for v in self._model().embed([pre + t for t in texts], batch_size=16)]
+
+    def embed_query(self, text):
+        return next(iter(self._model().embed([self._prefix("query") + text]))).tolist()
+
+
 def make_embeddings(api_key=None):
+    if get_embedding_provider() == "local":
+        return LocalE5Embeddings()
+
     from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
     api_key = api_key or _clean(os.getenv("GOOGLE_API_KEY", ""))
     if not api_key:
         return None
-    return GoogleGenerativeAIEmbeddings(model=EMBEDDING_MODEL, google_api_key=api_key)
+    return GoogleGenerativeAIEmbeddings(model=GEMINI_EMBEDDING_MODEL, google_api_key=api_key)
 
 
 def classify_quota_error(err):
@@ -126,7 +176,7 @@ def upsert_chunks(col, embeddings, ids, docs, metas, log=print, sleep=time.sleep
     if todo and embeddings is None:
         stats["pending"] = len(todo)
         stats["stopped"] = True
-        log("[임베딩 생략] GOOGLE_API_KEY가 없어 새 조각 {0}개를 채우지 못했습니다.".format(len(todo)))
+        log("[임베딩 생략] 임베딩 모델을 준비하지 못해 새 조각 {0}개를 채우지 못했습니다.".format(len(todo)))
         return stats
 
     for i in range(0, len(todo), EMBED_BATCH_SIZE):

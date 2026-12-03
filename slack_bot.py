@@ -29,7 +29,8 @@ from backend.bim_agent import (
     get_indexed_manual_list,
     find_referenced_server_files,
     generate_revit_shared_param_file,
-    generate_revit_setup_script
+    generate_revit_setup_script,
+    warm_up_embeddings
 )
 from data_pipeline.hybrid_server_sync import (
     TAXONOMY_USAGE,
@@ -475,5 +476,6 @@ if __name__ == "__main__":
     print("==================================================================")
     print("[BF AI Assistant 슬랙 봇 가동 완료 - 8열 로그 스키마 & 행 높이 고정 반영]")
     print("==================================================================")
+    warm_up_embeddings()
     handler = SocketModeHandler(app, SLACK_APP_TOKEN)
     handler.start()
