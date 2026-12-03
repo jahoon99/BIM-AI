@@ -9,9 +9,7 @@ import hashlib
 import datetime
 import tempfile
 from dotenv import load_dotenv
-import chromadb
 import gspread
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 BASE_DIR = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
@@ -734,150 +732,109 @@ def extract_text_and_slides_from_file(file_path, rel_folder="", rel_path=""):
     return page_blocks, full_body_text, slide_records
 
 
-def _build_local_fallback_vector(text_str, dim=3072):
-    vec = [0.0] * dim
-    tokens = re.findall(r'[a-zA-Z0-9가-힣]{2,}', (text_str or "").lower())
-    if not tokens:
-        vec[0] = 1.0
-        return vec
-    for tok in tokens:
-        h = int(hashlib.md5(tok.encode("utf-8")).hexdigest()[:8], 16)
-        vec[h % dim] += 1.0
-    norm = sum(x * x for x in vec) ** 0.5
-    if norm > 0:
-        vec = [x / norm for x in vec]
-    return vec
+def build_chunks_for_item(item, page_blocks, splitter):
+    """
+    한 파일의 본문 블록을 검색용 조각(chunk)으로 나눈다.
+    반환: (ids, docs, metas, vdb_row 또는 None)
+    """
+    fname = item.get("file_name", "")
+    fpath = item.get("server_path", "")
+    ext = os.path.splitext(fname)[1].lower().lstrip(".")
+    proj_name = item.get("project_name", "공통")
+    task_cat = item.get("task_type", "설계검토")
+    rel_folder = item.get("rel_folder", "사내서버")
+    rel_path_key = item.get("rel_path") or os.path.join(rel_folder, fname)
+    file_hash = hashlib.md5(rel_path_key.replace("\\", "/").encode("utf-8")).hexdigest()[:10]
+
+    ids, docs, metas = [], [], []
+    total_chars = 0
+    for loc_label, blk_text in page_blocks or []:
+        for sc in splitter.split_text(blk_text):
+            sc_clean = sc.strip()
+            if not sc_clean:
+                continue
+            ids.append("srv_{0}_{1}".format(file_hash, len(ids)))
+            docs.append(sc_clean)
+            total_chars += len(sc_clean)
+            metas.append({
+                "file_name": fname,
+                "domain_group": proj_name,
+                "doc_category": task_cat,
+                "folder_path": rel_folder,
+                "file_ext": ext,
+                "location": loc_label,
+                "chunk_type": "사내서버아웃풋" if item.get("is_inhouse_output") else "발주처및표준지침",
+                "setup_topic": "{0}_{1}_{2}".format(
+                    item.get("usage", ""), item.get("method_type", ""), item.get("discipline", "")
+                ),
+                "drive_link": fpath
+            })
+
+    if not ids:
+        return ids, docs, metas, None
+    vdb_row = [proj_name, task_cat, rel_folder, fname, ext, len(ids), total_chars, round(total_chars / len(ids)), fpath]
+    return ids, docs, metas, vdb_row
 
 
 def ingest_and_summarize_chunks(new_catalog_pairs, cached_vdb_rows, active_file_names):
+    """
+    신규·변경 파일을 로컬 벡터DB에 적재한다.
+    임베딩 한도에 걸리면 임시 벡터를 넣지 않고 멈추며, 다음 실행 때 같은 조각을 이어서 채운다.
+    """
+    from data_pipeline import vector_store
+
     splitter = RecursiveCharacterTextSplitter(chunk_size=1200, chunk_overlap=150)
 
     col = None
-    existing_ids = set()
     try:
-        from backend.bim_agent import get_collection
-        col = get_collection()
-        if col is not None:
-            existing_data = col.get(include=["metadatas"])
-            existing_ids = set(existing_data.get("ids", []))
-            stale_ids = []
-            for cid, meta in zip(existing_data.get("ids", []), existing_data.get("metadatas", [])):
-                if meta:
-                    m_fn = meta.get("file_name", "")
-                    if m_fn and (m_fn not in active_file_names or m_fn.lower() in EXCLUDED_SYSTEM_FILES or m_fn.lower().endswith(".md")):
-                        stale_ids.append(cid)
-            if stale_ids:
-                try:
-                    col.delete(ids=stale_ids)
-                    existing_ids -= set(stale_ids)
-                except Exception:
-                    pass
+        _, col, path = vector_store.open_collection()
+        print("[벡터DB] 로컬 경로:", path)
+        existing_data = col.get(include=["metadatas"])
+        stale_ids = []
+        for cid, meta in zip(existing_data.get("ids", []), existing_data.get("metadatas", [])):
+            if meta:
+                m_fn = meta.get("file_name", "")
+                if m_fn and (m_fn not in active_file_names or m_fn.lower() in EXCLUDED_SYSTEM_FILES or m_fn.lower().endswith(".md")):
+                    stale_ids.append(cid)
+        if stale_ids:
+            try:
+                col.delete(ids=stale_ids)
+            except Exception:
+                pass
     except Exception as e:
         print("[ChromaDB 컬렉션 조회 안내]:", e)
+        col = None
 
-    embeddings = None
-    if GOOGLE_API_KEY and new_catalog_pairs:
-        try:
-            embeddings = GoogleGenerativeAIEmbeddings(
-                model="models/gemini-embedding-001",
-                google_api_key=GOOGLE_API_KEY
-            )
-        except Exception:
-            embeddings = None
+    embeddings = vector_store.make_embeddings(GOOGLE_API_KEY) if new_catalog_pairs else None
 
-    quota_exhausted = False
     vdb_summary_rows = list(cached_vdb_rows)
-    pending_ids = []
-    pending_docs = []
-    pending_metas = []
     new_computed_map = {}
+    all_ids, all_docs, all_metas = [], [], []
 
     for item, page_blocks in new_catalog_pairs:
-        if not page_blocks:
+        ids, docs, metas, vdb_row = build_chunks_for_item(item, page_blocks, splitter)
+        if not ids:
             continue
+        all_ids.extend(ids)
+        all_docs.extend(docs)
+        all_metas.extend(metas)
+        vdb_summary_rows.append(vdb_row)
+        new_computed_map[item.get("server_path", "")] = vdb_row
 
-        fname = item.get("file_name", "")
-        fpath = item.get("server_path", "")
-        ext = os.path.splitext(fname)[1].lower().lstrip(".")
-        proj_name = item.get("project_name", "공통")
-        task_cat = item.get("task_type", "설계검토")
-        rel_folder = item.get("rel_folder", "사내서버")
-        rel_path_key = item.get("rel_path") or os.path.join(rel_folder, fname)
-        file_hash = hashlib.md5(rel_path_key.replace("\\", "/").encode("utf-8")).hexdigest()[:10]
-
-        doc_chunk_cnt = 0
-        doc_total_chars = 0
-
-        for loc_label, blk_text in page_blocks:
-            sub_chunks = splitter.split_text(blk_text)
-            for sc in sub_chunks:
-                sc_clean = sc.strip()
-                if not sc_clean:
-                    continue
-                cid = "srv_{0}_{1}".format(file_hash, doc_chunk_cnt)
-                doc_chunk_cnt += 1
-                doc_total_chars += len(sc_clean)
-
-                if col is not None:
-                    meta = {
-                        "file_name": fname,
-                        "domain_group": proj_name,
-                        "doc_category": task_cat,
-                        "folder_path": rel_folder,
-                        "file_ext": ext,
-                        "location": loc_label,
-                        "chunk_type": "사내서버아웃풋" if item.get("is_inhouse_output") else "발주처및표준지침",
-                        "setup_topic": "{0}_{1}_{2}".format(
-                            item.get("usage", ""), item.get("method_type", ""), item.get("discipline", "")
-                        ),
-                        "drive_link": fpath
-                    }
-                    pending_ids.append(cid)
-                    pending_docs.append(sc_clean)
-                    pending_metas.append(meta)
-
-        if doc_chunk_cnt > 0:
-            avg_chars = round(doc_total_chars / doc_chunk_cnt)
-            row_val = [
-                proj_name,
-                task_cat,
-                rel_folder,
-                fname,
-                ext,
-                doc_chunk_cnt,
-                doc_total_chars,
-                avg_chars,
-                fpath
-            ]
-            vdb_summary_rows.append(row_val)
-            new_computed_map[fpath] = row_val
-
-    if col is not None and pending_ids:
-        batch_size = 50
-        for i in range(0, len(pending_ids), batch_size):
-            b_ids = pending_ids[i:i + batch_size]
-            b_docs = pending_docs[i:i + batch_size]
-            b_metas = pending_metas[i:i + batch_size]
-
-            need_embed = any(bid not in existing_ids for bid in b_ids)
-            b_vecs = None
-
-            if need_embed and embeddings is not None and not quota_exhausted:
-                try:
-                    b_vecs = embeddings.embed_documents(b_docs)
-                except Exception as e:
-                    if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e) or "PerDay" in str(e):
-                        quota_exhausted = True
-                        print("[임베딩 API 할당량 초과 감지] 로컬 고속 해시 벡터로 전환하여 누락 없이 적재합니다.")
-                    b_vecs = None
-
-            if b_vecs is None:
-                b_vecs = [_build_local_fallback_vector(doc_txt, dim=3072) for doc_txt in b_docs]
-
+        # 파일 내용이 줄어 조각 수가 줄었으면 남는 예전 조각을 지운다
+        if col is not None:
             try:
-                col.upsert(ids=b_ids, embeddings=b_vecs, documents=b_docs, metadatas=b_metas)
-            except Exception as e_up:
-                print("[ChromaDB 배치 적재 경고]:", e_up)
+                old = col.get(where={"drive_link": item.get("server_path", "")}, include=[])
+                extra = [cid for cid in old.get("ids", []) if cid not in set(ids)]
+                if extra:
+                    col.delete(ids=extra)
+            except Exception:
+                pass
+
+    if col is not None and all_ids:
+        stats = vector_store.upsert_chunks(col, embeddings, all_ids, all_docs, all_metas)
+        print("[벡터DB 적재] 새로 임베딩 {0} / 변경 없음 {1} / 한도로 보류 {2}".format(
+            stats["embedded"], stats["skipped"], stats["pending"]))
 
     vdb_summary_rows.sort(key=lambda x: (str(x[2]), str(x[3])))
     return vdb_summary_rows, new_computed_map
@@ -1145,6 +1102,70 @@ def scan_local_archive_to_index(storage_root):
     }
 
 
+def analyze_archive_file(full_path, fname, rel_path, rel_folder, size_mb, mtime_str):
+    """
+    파일 1개를 분석해 카탈로그 항목(item)과 본문 블록을 만든다. 파일·시트 등에 기록은 하지 않는다.
+    반환: (item, page_blocks, slide_records, quantity_records, is_output)
+    """
+    ext_low = os.path.splitext(fname.lower())[1]
+    page_blocks, body_text, slide_records, quantity_records, _ = extract_file_evidence(
+        full_path, rel_folder=rel_folder, rel_path=rel_path
+    )
+    is_output, asset_role, excl_reason = evaluate_file_sales_eligibility(rel_folder, fname, body_text[:1200])
+
+    proj_name = extract_project_name(rel_folder, fname, body_text)
+    default_tasks = infer_default_task_from_folder(rel_folder, is_output)
+    doc_rev = extract_revision_info(fname, body_text[:1500])
+    analysis_corpus = "{0} {1} {2}".format(rel_folder, fname, body_text[:60000])
+    usages = resolve_primary_usages(rel_folder, fname, body_text[:1500], body_text, TAXONOMY_USAGE)
+    methods = analyze_multi_labels(analysis_corpus, TAXONOMY_METHOD, ["일반공법"], rel_folder, fname)
+    disciplines = analyze_multi_labels(analysis_corpus, TAXONOMY_DISCIPLINE, ["RC"], rel_folder, fname)
+    tasks = analyze_multi_labels(analysis_corpus, TAXONOMY_TASK, default_tasks, rel_folder, fname)
+    if quantity_records and "수량" not in tasks:
+        tasks = ["수량"] + tasks
+    media_type = detect_media_type(ext_low)
+
+    content_summary = body_text[:180].replace("\n", " ").strip() if body_text else "시각/모델 원본 자산"
+
+    item = {
+        "project_name": proj_name,
+        "file_name": fname,
+        "is_inhouse_output": is_output,
+        "is_sales_presentable": is_output,
+        "asset_role": asset_role,
+        "exclusion_reason": excl_reason,
+        "document_revision": doc_rev,
+        "arch_priority": compute_arch_priority(fname, body_text[:10000]),
+        "usages": usages,
+        "methods": methods,
+        "disciplines": disciplines,
+        "tasks": tasks,
+        "usage": ", ".join(usages),
+        "method_type": ", ".join(methods),
+        "discipline": ", ".join(disciplines),
+        "task_type": ", ".join(tasks),
+        "media_type": media_type,
+        "slide_count": len(slide_records) if is_output else 0,
+        "quantity_row_count": len(quantity_records) if is_output else 0,
+        "category": "[{0}] 용도:{1} | 공법:{2} | 공종:{3} | 업무:{4}".format(
+            proj_name, "/".join(usages), "/".join(methods), "/".join(disciplines), "/".join(tasks)
+        ),
+        "software_version": ext_low.lstrip(".").upper() or "FILE",
+        "size_mb": size_mb,
+        "modified_at": mtime_str,
+        "server_path": full_path,
+        "source_path": full_path,
+        "rel_folder": rel_folder,
+        "rel_path": rel_path,
+        "content_preview": content_summary,
+        "description": "[{0} | {1}] {2}".format(
+            "사내아웃풋" if is_output else "기준지침", proj_name, content_summary[:80]
+        ),
+        "drive_link": full_path
+    }
+    return item, page_blocks, slide_records, quantity_records, is_output
+
+
 def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
     global SERVER_STORAGE_PATH, SYSTEM_INDEX_DIR, PROJECT_OUTPUT_DIR, ARCHIVE_ROOT_DIR, DOC_MARKDOWN_DIR, CHROMA_PATH, CATALOG_JSON_PATH, SLIDES_JSON_PATH, QUANTITIES_JSON_PATH, EXCEL_LEDGER_PATH, MANIFEST_CACHE_PATH, IS_SERVER_ACCESSIBLE
     (
@@ -1274,66 +1295,14 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
                 continue
 
             analyzed_cnt += 1
-            page_blocks, body_text, slide_records, quantity_records, _ = extract_file_evidence(
-                full_path, rel_folder=rel_folder, rel_path=rel_path
+            item, page_blocks, slide_records, quantity_records, is_output = analyze_archive_file(
+                full_path, fname, rel_path, rel_folder, size_mb, mtime_str
             )
-            is_output, asset_role, excl_reason = evaluate_file_sales_eligibility(rel_folder, fname, body_text[:1200])
 
             if is_output and slide_records:
                 all_slides.extend(slide_records)
             if is_output and quantity_records:
                 all_quantities.extend(quantity_records)
-
-            proj_name = extract_project_name(rel_folder, fname, body_text)
-            default_tasks = infer_default_task_from_folder(rel_folder, is_output)
-            doc_rev = extract_revision_info(fname, body_text[:1500])
-            analysis_corpus = "{0} {1} {2}".format(rel_folder, fname, body_text[:60000])
-            usages = resolve_primary_usages(rel_folder, fname, body_text[:1500], body_text, TAXONOMY_USAGE)
-            methods = analyze_multi_labels(analysis_corpus, TAXONOMY_METHOD, ["일반공법"], rel_folder, fname)
-            disciplines = analyze_multi_labels(analysis_corpus, TAXONOMY_DISCIPLINE, ["RC"], rel_folder, fname)
-            tasks = analyze_multi_labels(analysis_corpus, TAXONOMY_TASK, default_tasks, rel_folder, fname)
-            if quantity_records and "수량" not in tasks:
-                tasks = ["수량"] + tasks
-            media_type = detect_media_type(ext_low)
-
-            content_summary = body_text[:180].replace("\n", " ").strip() if body_text else "시각/모델 원본 자산"
-
-            item = {
-                "project_name": proj_name,
-                "file_name": fname,
-                "is_inhouse_output": is_output,
-                "is_sales_presentable": is_output,
-                "asset_role": asset_role,
-                "exclusion_reason": excl_reason,
-                "document_revision": doc_rev,
-                "arch_priority": compute_arch_priority(fname, body_text[:10000]),
-                "usages": usages,
-                "methods": methods,
-                "disciplines": disciplines,
-                "tasks": tasks,
-                "usage": ", ".join(usages),
-                "method_type": ", ".join(methods),
-                "discipline": ", ".join(disciplines),
-                "task_type": ", ".join(tasks),
-                "media_type": media_type,
-                "slide_count": len(slide_records) if is_output else 0,
-                "quantity_row_count": len(quantity_records) if is_output else 0,
-                "category": "[{0}] 용도:{1} | 공법:{2} | 공종:{3} | 업무:{4}".format(
-                    proj_name, "/".join(usages), "/".join(methods), "/".join(disciplines), "/".join(tasks)
-                ),
-                "software_version": ext_low.lstrip(".").upper() or "FILE",
-                "size_mb": size_mb,
-                "modified_at": mtime_str,
-                "server_path": full_path,
-                "source_path": full_path,
-                "rel_folder": rel_folder,
-                "rel_path": rel_path,
-                "content_preview": content_summary,
-                "description": "[{0} | {1}] {2}".format(
-                    "사내아웃풋" if is_output else "기준지침", proj_name, content_summary[:80]
-                ),
-                "drive_link": full_path
-            }
 
             dist_path = distribute_to_project_output_folder(item, full_path)
             item["distributed_path"] = dist_path if dist_path != full_path else ""

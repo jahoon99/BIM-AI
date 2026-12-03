@@ -1,11 +1,9 @@
 import os
 import io
 import re
-import stat
 import time
 import uuid
 import json
-import shutil
 import datetime
 import tempfile
 import threading
@@ -81,7 +79,6 @@ if CRED_PATH and not os.path.isabs(CRED_PATH):
 
 SHEET_ID = _clean_env("SPREADSHEET_ID")
 RAW_SERVER_PATH = _read_raw_server_path("SERVER_STORAGE_PATH")
-RAW_CHROMA_PATH = _read_raw_server_path("CHROMA_DB_PATH")
 
 os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
 
@@ -91,7 +88,6 @@ if RAW_SERVER_PATH and _check_server_accessible(RAW_SERVER_PATH):
     QA_MD_ARCHIVE_DIR = os.path.join(SYSTEM_INDEX_DIR, "qa_answer_logs")
     os.makedirs(SYSTEM_INDEX_DIR, exist_ok=True)
     os.makedirs(QA_MD_ARCHIVE_DIR, exist_ok=True)
-    MASTER_CHROMA_PATH = RAW_CHROMA_PATH or os.path.join(SYSTEM_INDEX_DIR, "chroma_db")
     CATALOG_JSON_PATH = os.path.join(SYSTEM_INDEX_DIR, "showcase_catalog.json")
     SLIDES_JSON_PATH = os.path.join(SYSTEM_INDEX_DIR, "showcase_slides_index.json")
     MANIFEST_CACHE_PATH = os.path.join(SYSTEM_INDEX_DIR, "sync_manifest_cache.json")
@@ -103,7 +99,6 @@ else:
     os.makedirs(QA_MD_ARCHIVE_DIR, exist_ok=True)
     SERVER_STORAGE_PATH = RAW_SERVER_PATH or FALLBACK_TEMP_ROOT
     SYSTEM_INDEX_DIR = FALLBACK_TEMP_ROOT
-    MASTER_CHROMA_PATH = os.path.join(FALLBACK_TEMP_ROOT, "chroma_db")
     CATALOG_JSON_PATH = os.path.join(FALLBACK_TEMP_ROOT, "showcase_catalog.json")
     SLIDES_JSON_PATH = os.path.join(FALLBACK_TEMP_ROOT, "showcase_slides_index.json")
     MANIFEST_CACHE_PATH = os.path.join(FALLBACK_TEMP_ROOT, "sync_manifest_cache.json")
@@ -166,70 +161,76 @@ STOPWORDS_KO = {
 _EMBED_QUOTA_COOLDOWN_UNTIL = 0.0
 _LOG_LOCK = threading.Lock()
 
-llm = ChatGoogleGenerativeAI(
-    model="gemini-3.8-flash",
-    google_api_key=GOOGLE_API_KEY,
-    temperature=0.1
-)
+# 답변 모델: 무료 등급에서는 gemini-*-flash 계열이 혼잡(503)으로 자주 실패해(2026-12-03 측정),
+# 빠르고 안정적인 flash-lite를 기본으로 쓰고, 실패하면 오래 재시도하지 않고 바로 다음 모델로 넘긴다.
+# .env에서 LLM_MODEL / LLM_FALLBACK_MODELS(쉼표 구분)로 바꿀 수 있다.
+PRIMARY_LLM_MODEL = _clean_env("LLM_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_LLM_MODELS = [
+    m.strip() for m in _clean_env("LLM_FALLBACK_MODELS", "gemini-3.1-flash-lite").split(",") if m.strip()
+]
+LLM_TIMEOUT_SECONDS = 20
+
+
+def _make_llm(model_name, retries=1, **extra):
+    return ChatGoogleGenerativeAI(
+        model=model_name,
+        google_api_key=GOOGLE_API_KEY,
+        temperature=0.1,
+        max_retries=retries,
+        timeout=LLM_TIMEOUT_SECONDS,
+        **extra
+    )
+
+
+_primary_llm = _make_llm(PRIMARY_LLM_MODEL, retries=0)
+llm = _primary_llm.with_fallbacks([_make_llm(m) for m in FALLBACK_LLM_MODELS]) if FALLBACK_LLM_MODELS else _primary_llm
+
+
+def _content_to_text(content):
+    if isinstance(content, list):
+        return "".join(
+            part["text"] if isinstance(part, dict) and "text" in part else (part if isinstance(part, str) else "")
+            for part in content
+        )
+    return str(content or "")
+
+
+def _generate_answer(prompt, on_partial=None, min_interval=1.5):
+    """
+    답변을 생성한다. on_partial이 주어지면 스트리밍하면서 min_interval초마다 지금까지의 답변을 넘겨준다.
+    """
+    if on_partial is None:
+        return _content_to_text(llm.invoke(prompt).content)
+    parts = []
+    last_push = 0.0
+    for chunk in llm.stream(prompt):
+        parts.append(_content_to_text(chunk.content))
+        now = time.time()
+        if now - last_push >= min_interval:
+            last_push = now
+            try:
+                on_partial("".join(parts))
+            except Exception:
+                pass
+    return "".join(parts)
 embeddings = GoogleGenerativeAIEmbeddings(
     model="models/gemini-embedding-001",
     google_api_key=GOOGLE_API_KEY
 )
 
 
-def _unlock_folder_permissions(folder_p):
-    try:
-        os.makedirs(folder_p, exist_ok=True)
-        os.chmod(folder_p, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-    except Exception:
-        pass
-
-
-def _copy_unlocked_files(src_dir, dst_dir):
-    os.makedirs(dst_dir, exist_ok=True)
-    if not os.path.exists(src_dir):
-        return
-    for root, dirs, files in os.walk(src_dir):
-        rel = os.path.relpath(root, src_dir)
-        target_root = dst_dir if rel == "." else os.path.join(dst_dir, rel)
-        os.makedirs(target_root, exist_ok=True)
-        for fn in files:
-            if fn.endswith(("-wal", "-shm", ".lock")):
-                continue
-            src_f = os.path.join(root, fn)
-            dst_f = os.path.join(target_root, fn)
-            try:
-                if not os.path.exists(dst_f) or os.path.getmtime(src_f) > os.path.getmtime(dst_f):
-                    shutil.copy2(src_f, dst_f)
-                    os.chmod(dst_f, stat.S_IWRITE | stat.S_IREAD)
-            except Exception:
-                pass
-
-
 def init_safe_chroma_client():
-    target_path = MASTER_CHROMA_PATH
+    """
+    검색용 벡터DB는 봇 PC 로컬 디스크(data_pipeline.vector_store.get_local_chroma_path)에서 연다.
+    사내 서버(네트워크 공유)에 두면 ChromaDB 색인 파일이 손상될 수 있어 서버 경로는 쓰지 않는다.
+    """
+    from data_pipeline import vector_store
     try:
-        _unlock_folder_permissions(target_path)
-        client = chromadb.PersistentClient(path=target_path)
-        col = client.get_or_create_collection(name="bim_manuals", metadata={"hnsw:space": "cosine"})
-        return client, col, target_path
-    except Exception as e1:
-        print("[ChromaDB 네트워크 동시접속 캐시 가동] 사내 서버 DB 잠금 감지 ({0}) -> 시스템 임시 캐시 연결".format(e1))
-
-    temp_cache_path = os.path.join(tempfile.gettempdir(), "BIM_AI_Chroma_Runtime_Cache")
-    try:
-        _copy_unlocked_files(target_path, temp_cache_path)
-        _unlock_folder_permissions(temp_cache_path)
-        client = chromadb.PersistentClient(path=temp_cache_path)
-        col = client.get_or_create_collection(name="bim_manuals", metadata={"hnsw:space": "cosine"})
-        return client, col, temp_cache_path
-    except Exception:
-        try:
-            client = chromadb.EphemeralClient()
-            col = client.get_or_create_collection(name="bim_manuals", metadata={"hnsw:space": "cosine"})
-            return client, col, temp_cache_path
-        except Exception:
-            return None, None, target_path
+        client, col, path = vector_store.open_collection()
+        return client, col, path
+    except Exception as e:
+        print("[벡터DB 연결 실패] 로컬 벡터DB를 열 수 없습니다:", e)
+        return None, None, ""
 
 
 chroma_client, collection, CHROMA_PATH = init_safe_chroma_client()
@@ -1029,7 +1030,8 @@ def get_ai_response(
     requester="웹사용자 (Web_User)",
     task_type="AI 자동 통합 검색",
     applied_filter="전체 분류",
-    raw_user_query=None
+    raw_user_query=None,
+    on_partial=None
 ):
     history_text = "이전 대화 없음"
     if chat_history:
@@ -1069,9 +1071,7 @@ def get_ai_response(
         "[사내 서버 산출물 파일 목록]\n{3}"
     ).format(history_text, user_query, manual_context, file_context)
 
-    response = llm.invoke(prompt)
-    content = response.content
-    final_answer = "\n".join([part["text"] if isinstance(part, dict) and "text" in part else str(part) for part in content]) if isinstance(content, list) else str(content)
+    final_answer = _generate_answer(prompt, on_partial=on_partial)
 
     ref_tuples = find_referenced_server_files("{0}\n{1}".format(final_answer, manual_context), max_files=5)
     ref_names = [t[0] for t in ref_tuples]

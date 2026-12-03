@@ -170,20 +170,16 @@ def post_answer_to_main_channel(client, channel_id, status_ts, user_query, ai_an
     except Exception:
         pass
 
+    # 참조 원본은 매번 업로드하지 않고(대용량 pptx 등으로 느려짐) 사내 서버 경로만 안내한다.
     ref_files = find_referenced_server_files("{0}\n{1}".format(ai_answer, manual_ctx), max_files=3)
-    for r_fname, r_fpath in ref_files:
+    if ref_files:
+        lines = ["*[사내 서버 참조 원본 파일]*"]
+        for r_fname, r_fpath in ref_files:
+            lines.append("• `{0}`\n  `{1}`".format(r_fname, r_fpath))
         try:
-            if os.path.exists(r_fpath) and os.path.getsize(r_fpath) <= 25 * 1024 * 1024:
-                with open(r_fpath, "rb") as rf:
-                    client.files_upload_v2(
-                        channel=channel_id,
-                        file=rf,
-                        filename=r_fname,
-                        title=r_fname,
-                        initial_comment="*[사내 서버 참조 원본 파일]* `{0}`".format(r_fname)
-                    )
+            client.chat_postMessage(channel=channel_id, text="\n".join(lines))
         except Exception:
-            continue
+            pass
 
 
 def run_async_qa_pipeline(
@@ -198,6 +194,21 @@ def run_async_qa_pipeline(
     applied_filter="전체 분류",
     raw_user_query=None
 ):
+    shown_query = (raw_user_query or synthesized_query)[:180]
+
+    def show_partial(partial_text):
+        # 답변이 만들어지는 대로 상태 메시지를 갱신해 바로 읽을 수 있게 한다.
+        if not status_ts or not partial_text:
+            return
+        body = convert_md_to_slack_mrkdwn(partial_text)
+        if len(body) > 2600:
+            body = body[-2600:]
+        client.chat_update(
+            channel=channel_id,
+            ts=status_ts,
+            text="*[BF AI 실무 가이드 답변 작성 중...]*\n> *질문:* {0}\n\n{1}".format(shown_query, body)
+        )
+
     try:
         ans, m_ctx, _ = get_ai_response(
             synthesized_query,
@@ -207,11 +218,15 @@ def run_async_qa_pipeline(
             requester=requester_display,
             task_type=task_type,
             applied_filter=applied_filter,
-            raw_user_query=raw_user_query if raw_user_query else synthesized_query
+            raw_user_query=raw_user_query if raw_user_query else synthesized_query,
+            on_partial=show_partial
         )
         post_answer_to_main_channel(client, channel_id, status_ts, raw_user_query or synthesized_query, ans, manual_ctx=m_ctx)
     except Exception as e:
-        err_txt = "*[오류 안내]* 질문 처리 중 예외가 발생했습니다: `{0}`".format(e)
+        if re.search(r"503|UNAVAILABLE|429|RESOURCE_EXHAUSTED|timed out|read operation", str(e), re.IGNORECASE):
+            err_txt = "*[안내]* 지금 AI 모델 사용량이 많아 답변을 만들지 못했습니다. 1~2분 뒤 다시 질문해 주세요."
+        else:
+            err_txt = "*[오류 안내]* 질문 처리 중 예외가 발생했습니다: `{0}`".format(str(e)[:300])
         if status_ts:
             try:
                 client.chat_update(channel=channel_id, ts=status_ts, text=err_txt)
@@ -317,7 +332,7 @@ def handle_slash_command(ack, body, client):
     if text_arg:
         res = client.chat_postMessage(
             channel=channel_id,
-            text="*질문 분석 및 사내 서버 자료 고속 탐색 중입니다... (약 5~8초 소요)*\n> *요청 내용:* {0}".format(text_arg)
+            text="*사내 자료를 찾고 있습니다. 답변이 작성되는 대로 이 메시지에 바로 표시됩니다.*\n> *요청 내용:* {0}".format(text_arg)
         )
         status_ts = res.get("ts")
         t = threading.Thread(
@@ -380,7 +395,7 @@ def handle_modal_submission(ack, body, client, view):
 
     res = client.chat_postMessage(
         channel=channel_id,
-        text="*질문 분석 및 사내 서버 자료 고속 탐색 중입니다... (약 5~8초 소요)*\n> *요청 내용:* {0}".format(raw_q or synthesized_query)
+        text="*사내 자료를 찾고 있습니다. 답변이 작성되는 대로 이 메시지에 바로 표시됩니다.*\n> *요청 내용:* {0}".format(raw_q or synthesized_query)
     )
     status_ts = res.get("ts")
 
@@ -416,7 +431,7 @@ def handle_app_mention(event, client):
 
     res = client.chat_postMessage(
         channel=channel_id,
-        text="*질문 분석 및 사내 서버 자료 고속 탐색 중입니다... (약 5~8초 소요)*\n> *요청 내용:* {0}".format(raw_text)
+        text="*사내 자료를 찾고 있습니다. 답변이 작성되는 대로 이 메시지에 바로 표시됩니다.*\n> *요청 내용:* {0}".format(raw_text)
     )
     status_ts = res.get("ts")
     t = threading.Thread(
@@ -445,7 +460,7 @@ def handle_direct_message(event, client):
 
     res = client.chat_postMessage(
         channel=channel_id,
-        text="*질문 분석 및 사내 서버 자료 고속 탐색 중입니다... (약 5~8초 소요)*\n> *요청 내용:* {0}".format(user_text)
+        text="*사내 자료를 찾고 있습니다. 답변이 작성되는 대로 이 메시지에 바로 표시됩니다.*\n> *요청 내용:* {0}".format(user_text)
     )
     status_ts = res.get("ts")
     t = threading.Thread(
