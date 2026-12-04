@@ -781,11 +781,12 @@ def ingest_and_summarize_chunks(new_catalog_pairs, cached_vdb_rows, active_file_
     신규·변경 파일을 로컬 벡터DB에 적재한다.
     임베딩 한도에 걸리면 임시 벡터를 넣지 않고 멈추며, 다음 실행 때 같은 조각을 이어서 채운다.
     """
-    from data_pipeline import vector_store
+    from data_pipeline import vector_store, vector_db_sync
 
     splitter = RecursiveCharacterTextSplitter(chunk_size=1200, chunk_overlap=150)
 
     col = None
+    changed = False
     try:
         _, col, path = vector_store.open_collection()
         print("[벡터DB] 로컬 경로:", path)
@@ -799,6 +800,7 @@ def ingest_and_summarize_chunks(new_catalog_pairs, cached_vdb_rows, active_file_
         if stale_ids:
             try:
                 col.delete(ids=stale_ids)
+                changed = True
             except Exception:
                 pass
     except Exception as e:
@@ -828,6 +830,7 @@ def ingest_and_summarize_chunks(new_catalog_pairs, cached_vdb_rows, active_file_
                 extra = [cid for cid in old.get("ids", []) if cid not in set(ids)]
                 if extra:
                     col.delete(ids=extra)
+                    changed = True
             except Exception:
                 pass
 
@@ -835,6 +838,11 @@ def ingest_and_summarize_chunks(new_catalog_pairs, cached_vdb_rows, active_file_
         stats = vector_store.upsert_chunks(col, embeddings, all_ids, all_docs, all_metas)
         print("[벡터DB 적재] 새로 임베딩 {0} / 변경 없음 {1} / 한도로 보류 {2}".format(
             stats["embedded"], stats["skipped"], stats["pending"]))
+        changed = changed or stats["embedded"] > 0
+
+    if changed:
+        # 바뀐 내용이 있으면 사내 서버의 벡터DB 원본도 갱신 (다른 PC·재설치 때 그대로 가져다 씀)
+        vector_db_sync.safe_publish()
 
     vdb_summary_rows.sort(key=lambda x: (str(x[2]), str(x[3])))
     return vdb_summary_rows, new_computed_map

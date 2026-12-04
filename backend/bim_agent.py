@@ -231,7 +231,9 @@ def init_safe_chroma_client():
     검색용 벡터DB는 봇 PC 로컬 디스크(data_pipeline.vector_store.get_local_chroma_path)에서 연다.
     사내 서버(네트워크 공유)에 두면 ChromaDB 색인 파일이 손상될 수 있어 서버 경로는 쓰지 않는다.
     """
-    from data_pipeline import vector_store
+    from data_pipeline import vector_store, vector_db_sync
+    # 사내 서버(NAS)에 더 최신 원본이 있으면 먼저 PC로 복사해 온다 (NAS에서 직접 열지는 않음)
+    vector_db_sync.safe_pull()
     try:
         client, col, path = vector_store.open_collection()
         return client, col, path

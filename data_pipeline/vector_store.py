@@ -30,19 +30,39 @@ def _clean(val):
     return val.strip().strip('"').strip("'").strip() if val else ""
 
 
+LOCAL_VECTOR_DB_DIR = os.path.join(BASE_DIR, "vector_db")  # git에 올라가지 않는 폴더(.gitignore)
+
+
+def _legacy_chroma_path():
+    # 이전 버전 기본 위치. 새 위치가 비어 있으면 한 번 옮겨 와서 다시 채우지 않아도 되게 한다.
+    root = os.getenv("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(root, "BIM_AI", "chroma_db")
+
+
+def _has_db(path):
+    return os.path.isfile(os.path.join(path, "chroma.sqlite3"))
+
+
 def get_local_chroma_path():
     """
     벡터DB 로컬 경로. .env의 LOCAL_CHROMA_DB_PATH가 있으면 그 값을,
-    없으면 %LOCALAPPDATA%\\BIM_AI\\chroma_db 를 사용한다.
+    없으면 BIM-AI 폴더 안의 vector_db\\chroma_db 를 사용한다.
     """
     custom = _clean(os.getenv("LOCAL_CHROMA_DB_PATH", ""))
     if custom:
         path = os.path.abspath(os.path.expandvars(os.path.expanduser(custom)))
     else:
-        root = os.getenv("LOCALAPPDATA") or os.path.expanduser("~")
-        path = os.path.join(root, "BIM_AI", "chroma_db")
+        path = os.path.join(LOCAL_VECTOR_DB_DIR, "chroma_db")
     if path.startswith("\\\\"):
         raise ValueError("벡터DB는 네트워크 경로에 둘 수 없습니다: {0}".format(path))
+    if not custom and not _has_db(path) and _has_db(_legacy_chroma_path()):
+        import shutil
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.isdir(path) and not os.listdir(path):
+            os.rmdir(path)
+        if not os.path.exists(path):
+            shutil.copytree(_legacy_chroma_path(), path)
+            print("[벡터DB] 이전 위치의 DB를 BIM-AI 폴더로 옮겨 왔습니다:", path)
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -64,11 +84,48 @@ def collection_name():
     return "bim_manuals_local_" + re.sub(r"[^a-z0-9]+", "_", get_local_embed_model_name().lower()).strip("_")[:40]
 
 
+def _ascii_link_root():
+    for base in (os.getenv("LOCALAPPDATA"), os.getenv("PROGRAMDATA"), os.getenv("PUBLIC")):
+        if base and base.isascii():
+            return os.path.join(base, "BIM_AI", "path_links")
+    raise RuntimeError("영문 경로의 작업 폴더를 찾지 못했습니다.")
+
+
+def chroma_safe_path(path):
+    """
+    ChromaDB의 색인 파일(HNSW)은 윈도우에서 한글이 들어간 경로를 읽고 쓰지 못한다.
+    (예전 사내 서버 DB가 '00_시스템인덱스' 경로에서 색인 파일 없이 깨져 있던 원인)
+    한글 경로면 영문 경로의 연결 폴더(정션)를 만들어 그 경로로 연다. 실제 파일은 원래 폴더에 그대로 있다.
+    """
+    path = os.path.abspath(path)
+    if path.isascii() or os.name != "nt":
+        return path
+    import hashlib
+    import subprocess
+
+    parent = os.path.dirname(path)
+    link = os.path.join(_ascii_link_root(), hashlib.md5(parent.lower().encode("utf-8")).hexdigest()[:10])
+    if os.path.lexists(link):
+        try:
+            same = os.path.normcase(os.path.realpath(link)) == os.path.normcase(os.path.realpath(parent))
+        except OSError:
+            same = False
+        if not same:
+            os.rmdir(link)  # 정션만 지워지고 대상 폴더는 그대로
+    if not os.path.lexists(link):
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.makedirs(parent, exist_ok=True)
+        res = subprocess.run(["cmd", "/c", "mklink", "/J", link, parent], capture_output=True, text=True, errors="replace")
+        if res.returncode != 0:
+            raise RuntimeError("벡터DB 연결 폴더를 만들지 못했습니다: " + (res.stderr or res.stdout).strip())
+    return os.path.join(link, os.path.basename(path))
+
+
 def open_collection(path=None):
     import chromadb
 
     path = path or get_local_chroma_path()
-    client = chromadb.PersistentClient(path=path)
+    client = chromadb.PersistentClient(path=chroma_safe_path(path))
     col = client.get_or_create_collection(name=collection_name(), metadata={"hnsw:space": "cosine"})
     return client, col, path
 

@@ -65,6 +65,7 @@ def iter_archive_files():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="임베딩 없이 조각 수만 계산")
+    ap.add_argument("--no-publish", action="store_true", help="다 채운 뒤 사내 서버에 원본을 저장하지 않음")
     args = ap.parse_args()
 
     if not sync.IS_SERVER_ACCESSIBLE:
@@ -123,6 +124,9 @@ def main():
     print("[재구축 결과] 문서 {files}개 / 조각 {chunks}개 / 새로 임베딩 {embedded} / 기존 유지 {skipped} / "
           "본문 없음 {no_text} / 아직 동기화 안 된 새 파일 {new_files}".format(**totals))
     print("[재구축] 로컬 벡터DB 조각 수:", col.count(), "/ 소요 {0:.0f}초".format(time.time() - t0))
+    if not args.dry_run and not stopped and not args.no_publish:
+        from data_pipeline import vector_db_sync
+        vector_db_sync.safe_publish()
     return 0
 
 
