@@ -309,7 +309,12 @@ def extract_revision_info(file_name="", doc_header_text="", page_text=""):
         if not src:
             continue
         if not rev_token:
-            m_rev = re.search(r"\b(Rev\.?\s*\d+(?:\.\d+)?|Ver\.?\s*\d+(?:\.\d+)?)\b", src, re.IGNORECASE)
+            # 파일명의 '_Rev00'처럼 밑줄 뒤에 붙은 개정번호도 인식한다('\b'는 '_' 뒤에서 성립하지 않음).
+            m_rev = re.search(
+                r"(?<![A-Za-z])(Rev\.?\s*\d+(?:\.\d+)?|Ver\.?\s*\d+(?:\.\d+)?)(?![0-9A-Za-z])",
+                src,
+                re.IGNORECASE,
+            )
             if m_rev:
                 rev_token = re.sub(r"\s+", "", m_rev.group(1))
                 if rev_token.lower().startswith("rev") and "." not in rev_token:

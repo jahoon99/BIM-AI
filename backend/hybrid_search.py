@@ -1,0 +1,206 @@
+"""
+하이브리드 검색: 키워드 검색(BM25) + 의미 검색(벡터) 결과를 합친 뒤, 재정렬 모델로 한 번 더 순위를 매긴다.
+
+- 키워드 검색: 프로젝트명·파일명·도면번호처럼 '그 단어가 들어간' 자료를 정확히 잡는다.
+  한국어는 형태소 분석기 없이 글자 2개 묶음(바이그램)으로 나눠 조사·띄어쓰기 차이에 강하게 했다.
+  파일명은 본문 앞에 붙여 함께 색인한다(프로젝트명을 말하면 그 프로젝트 자료가 올라오도록).
+- 의미 검색: 표현이 달라도 뜻이 비슷한 자료를 잡는다 (기존 벡터DB).
+- 두 결과는 순위 기반(RRF)으로 합친다.
+- 재정렬(선택, .env RERANK_ENABLED=1): 질문과 자료를 함께 읽고 관련도를 매기는 무료 로컬 모델(bge-reranker-v2-m3, 다국어)로 상위 후보만 다시 정렬한다.
+"""
+import math
+import os
+import re
+import threading
+import time
+from collections import Counter, defaultdict
+
+RRF_K = 60
+DENSE_CANDIDATES = 60
+SPARSE_CANDIDATES = 60
+RERANK_CANDIDATES = int(os.getenv("RERANK_CANDIDATES") or 30)
+RERANK_MAX_CHARS = int(os.getenv("RERANK_MAX_CHARS") or 1500)
+PER_DOC_LIMIT = 3
+INDEX_TTL_SECONDS = 600
+
+_TOKEN_RE = re.compile(r"[가-힣]+|[a-z0-9]+(?:[.\-][a-z0-9]+)*")
+
+
+def tokenize(text):
+    toks = []
+    for m in _TOKEN_RE.finditer((text or "").lower()):
+        w = m.group(0)
+        if w[0] >= "가":
+            if len(w) == 1:
+                continue
+            toks.extend(w[i:i + 2] for i in range(len(w) - 1))
+            if len(w) >= 3:
+                toks.append(w)
+        elif len(w) >= 2 or w.isdigit():
+            toks.append(w)
+    return toks
+
+
+def _file_label(meta):
+    name = str(meta.get("file_name", ""))
+    return re.sub(r"[_\[\]()]+", " ", name.rsplit(".", 1)[0])
+
+
+class BM25Index:
+    def __init__(self, ids, docs, metas, k1=1.4, b=0.6):
+        self.ids, self.docs, self.metas = ids, docs, metas
+        self.k1, self.b = k1, b
+        self.postings = defaultdict(list)
+        self.lengths = []
+        for i, (d, m) in enumerate(zip(docs, metas)):
+            m = m or {}
+            label = _file_label(m)
+            text = "{0} {0} {1} {2}".format(label, m.get("setup_topic", ""), d or "")
+            tf = Counter(tokenize(text))
+            self.lengths.append(sum(tf.values()))
+            for t, c in tf.items():
+                self.postings[t].append((i, c))
+        self.n = len(docs)
+        self.avg_len = (sum(self.lengths) / self.n) if self.n else 1.0
+
+    def search(self, query, limit=SPARSE_CANDIDATES, allowed=None):
+        scores = defaultdict(float)
+        for t in set(tokenize(query)):
+            plist = self.postings.get(t)
+            if not plist:
+                continue
+            idf = math.log(1 + (self.n - len(plist) + 0.5) / (len(plist) + 0.5))
+            for i, c in plist:
+                if allowed is not None and i not in allowed:
+                    continue
+                norm = c * (self.k1 + 1) / (c + self.k1 * (1 - self.b + self.b * self.lengths[i] / self.avg_len))
+                scores[i] += idf * norm
+        return sorted(scores.items(), key=lambda x: x[1], reverse=True)[:limit]
+
+
+class _Reranker:
+    def __init__(self):
+        self.model = None
+        self.failed = False
+        self.lock = threading.Lock()
+
+    def name(self):
+        return (os.getenv("RERANK_MODEL") or "BAAI/bge-reranker-v2-m3-int8").strip()
+
+    def enabled(self):
+        # 평가(eval/) 결과 하이브리드만으로도 정답 문서 상위 3위 적중 100%였고, 재정렬은 질문당 2~3초가 더 걸려 기본은 끔
+        return (os.getenv("RERANK_ENABLED") or "0").strip().lower() in ("1", "true", "yes", "on")
+
+    def get(self):
+        if self.failed or not self.enabled():
+            return None
+        with self.lock:
+            if self.model is None:
+                try:
+                    from fastembed.rerank.cross_encoder import TextCrossEncoder
+                    cache_dir = os.path.join(os.getenv("LOCALAPPDATA") or os.path.expanduser("~"), "BIM_AI", "models")
+                    self.model = TextCrossEncoder(self.name(), cache_dir=cache_dir)
+                except Exception as e:
+                    print("[재정렬 모델 준비 실패, 재정렬 없이 검색합니다]:", e)
+                    self.failed = True
+                    return None
+        return self.model
+
+    def score(self, query, texts):
+        model = self.get()
+        if model is None:
+            return None
+        return list(model.rerank(query, texts, batch_size=8))
+
+
+RERANKER = _Reranker()
+
+
+class HybridSearcher:
+    def __init__(self, get_collection, embed_query):
+        self.get_collection = get_collection
+        self.embed_query = embed_query
+        self._index = None
+        self._index_count = -1
+        self._index_time = 0.0
+        self._id_pos = {}
+        self._lock = threading.Lock()
+
+    def _ensure_index(self, col):
+        now = time.time()
+        if self._index is not None and now - self._index_time < INDEX_TTL_SECONDS:
+            return self._index
+        with self._lock:
+            count = col.count()
+            if self._index is None or count != self._index_count:
+                data = col.get(include=["documents", "metadatas"])
+                self._index = BM25Index(data.get("ids", []), data.get("documents", []), data.get("metadatas", []))
+                self._id_pos = {cid: i for i, cid in enumerate(self._index.ids)}
+                self._index_count = count
+            self._index_time = now
+        return self._index
+
+    def warm_up(self):
+        col = self.get_collection()
+        if col is not None:
+            self._ensure_index(col)
+        RERANKER.score("warm up", ["warm up"])
+
+    def search(self, query, top_k=8, target_files=None, query_vector=None, use_dense=True):
+        """
+        반환: [(문서조각, 메타데이터, 점수)]  (파일당 최대 3조각)
+        query_vector가 없거나 의미 검색이 실패하면 키워드 검색 결과만 쓴다.
+        """
+        col = self.get_collection()
+        if col is None:
+            return []
+        idx = self._ensure_index(col)
+        if not idx.n:
+            return []
+
+        allowed = None
+        if target_files:
+            tf = set(target_files)
+            allowed = {i for i, m in enumerate(idx.metas) if m and m.get("file_name") in tf}
+
+        fused = defaultdict(float)
+        for rank, (i, _) in enumerate(idx.search(query, allowed=allowed)):
+            fused[i] += 1.0 / (RRF_K + rank + 1)
+
+        if query_vector is None and use_dense:
+            try:
+                query_vector = self.embed_query(query)
+            except Exception as e:
+                print("[의미 검색 생략] 질문 임베딩 실패:", str(e)[:200])
+        if query_vector is not None:
+            try:
+                kwargs = {}
+                if target_files:
+                    kwargs["where"] = {"file_name": {"$in": list(target_files)}}
+                res = col.query(query_embeddings=[query_vector], n_results=DENSE_CANDIDATES, include=[], **kwargs)
+                for rank, cid in enumerate(res.get("ids", [[]])[0]):
+                    i = self._id_pos.get(cid)
+                    if i is not None:
+                        fused[i] += 1.0 / (RRF_K + rank + 1)
+            except Exception as e:
+                print("[의미 검색 생략]:", str(e)[:200])
+
+        ranked = sorted(fused.items(), key=lambda x: x[1], reverse=True)
+        head = ranked[:RERANK_CANDIDATES]
+        texts = ["{0}\n{1}".format(idx.metas[i].get("file_name", ""), (idx.docs[i] or "")[:RERANK_MAX_CHARS]) for i, _ in head]
+        scores = RERANKER.score(query, texts) if head else None
+        if scores is not None:
+            head = sorted(zip([i for i, _ in head], scores), key=lambda x: x[1], reverse=True)
+        ordered = head + ranked[RERANK_CANDIDATES:]
+
+        out, per_doc = [], Counter()
+        for i, sc in ordered:
+            meta = idx.metas[i] or {}
+            fname = meta.get("file_name", "")
+            if per_doc[fname] >= PER_DOC_LIMIT:
+                continue
+            per_doc[fname] += 1
+            out.append((idx.docs[i], meta, float(sc)))
+            if len(out) >= top_k:
+                break
+        return out
