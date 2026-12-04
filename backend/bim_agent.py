@@ -592,6 +592,43 @@ def _async_log_worker(row_10cols, full_ai_answer):
             print("[구글 시트 10열 질문로그 기록 오류]:", e)
 
 
+FEEDBACK_SHEET_TITLE = "답변_피드백"
+FEEDBACK_HEADERS = ["일시", "평가", "요청자", "채널", "질문", "AI 한줄 결론"]
+FEEDBACK_CSV_PATH = os.path.join(BASE_DIR, "logs", "answer_feedback.csv")
+
+
+def log_answer_feedback(rating, question, conclusion, requester="", channel=""):
+    """슬랙 👍/👎 피드백을 구글 시트 '답변_피드백' 탭과 PC의 logs\\answer_feedback.csv에 남긴다."""
+    row = [
+        datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "👍 도움 됨" if rating == "good" else "👎 부족함",
+        requester, channel, question, conclusion,
+    ]
+    with _LOG_LOCK:
+        try:
+            import csv
+            os.makedirs(os.path.dirname(FEEDBACK_CSV_PATH), exist_ok=True)
+            is_new = not os.path.exists(FEEDBACK_CSV_PATH)
+            with open(FEEDBACK_CSV_PATH, "a", encoding="utf-8-sig", newline="") as f:
+                w = csv.writer(f)
+                if is_new:
+                    w.writerow(FEEDBACK_HEADERS)
+                w.writerow(row)
+        except Exception as e:
+            print("[피드백 파일 기록 오류]:", e)
+        try:
+            if CRED_PATH and os.path.exists(CRED_PATH) and SHEET_ID:
+                sh_obj = gspread.service_account(filename=CRED_PATH).open_by_key(SHEET_ID)
+                try:
+                    ws_fb = sh_obj.worksheet(FEEDBACK_SHEET_TITLE)
+                except Exception:
+                    ws_fb = sh_obj.add_worksheet(title=FEEDBACK_SHEET_TITLE, rows="1000", cols=str(len(FEEDBACK_HEADERS)))
+                    ws_fb.append_row(FEEDBACK_HEADERS, value_input_option="RAW")
+                ws_fb.append_row(row, value_input_option="RAW")
+        except Exception as e:
+            print("[피드백 시트 기록 오류]:", e)
+
+
 def log_qa_history_to_sheet_and_excel(
     user_query,
     ai_answer,
@@ -965,7 +1002,8 @@ def get_ai_response(
         history_text = "\n".join(formatted_msgs)
 
     search_query = user_query
-    if chat_history and len(user_query) < 15:
+    # "그럼 수량은?"처럼 짧은 후속 질문은 앞 질문과 합쳐서 자료를 찾는다
+    if chat_history and len(user_query) < 30:
         last_user_msgs = [m["content"] for m in chat_history if m["role"] == "user"]
         if last_user_msgs:
             search_query = "{0} {1}".format(last_user_msgs[-1], user_query)

@@ -30,7 +30,9 @@ from backend.bim_agent import (
     find_referenced_server_files,
     generate_revit_shared_param_file,
     generate_revit_setup_script,
-    warm_up_embeddings
+    warm_up_embeddings,
+    extract_one_line_conclusion,
+    log_answer_feedback
 )
 from data_pipeline.hybrid_server_sync import (
     TAXONOMY_USAGE,
@@ -102,6 +104,73 @@ def resolve_slack_channel_display(client, channel_id, user_display=""):
     return formatted
 
 
+_ANSWER_HEADER_RE = re.compile(r"^\*\[BF AI 실무 가이드 답변[^\]]*\]\*\s*\n(?:> \*질문:\*[^\n]*\n)?\s*", re.MULTILINE)
+_SKIP_BOT_PREFIXES = ("*사내 자료를 찾고", "*[사내 서버 참조", "*[상세 리포트", "*[안내]", "*[오류 안내]", "이 답변이 도움이")
+HISTORY_MAX_MESSAGES = 8
+DM_MEMORY_SECONDS = 30 * 60
+_HISTORY_WARNED = set()
+
+
+def _history_from_messages(messages, current_ts):
+    """슬랙 메시지 목록을 AI가 읽는 대화 기록(role/content)으로 바꾼다."""
+    history = []
+    for m in messages:
+        if m.get("ts") == current_ts:
+            continue
+        text = (m.get("text") or "").strip()
+        if not text or m.get("subtype") in ("channel_join", "bot_add"):
+            continue
+        if m.get("bot_id"):
+            if text.startswith(_SKIP_BOT_PREFIXES) or "답변 작성 중..." in text[:60]:
+                continue
+            text = _ANSWER_HEADER_RE.sub("", text, count=1)
+            history.append({"role": "assistant", "content": text[:1500]})
+        else:
+            history.append({"role": "user", "content": re.sub(r"<@[^>]+>", "", text).strip()[:500]})
+    return history[-HISTORY_MAX_MESSAGES:]
+
+
+def fetch_conversation_history(client, channel_id, thread_ts=None, current_ts=None):
+    """
+    이어 묻기용 앞 대화.
+    - 스레드 안 질문: 그 스레드의 이전 메시지
+    - DM(스레드 밖): 최근 30분 안의 DM 대화
+    슬랙 앱 권한(channels:history 등)이 없으면 빈 기록으로 계속한다.
+    """
+    try:
+        if thread_ts:
+            res = client.conversations_replies(channel=channel_id, ts=thread_ts, limit=40)
+            return _history_from_messages(res.get("messages", []), current_ts)
+        if channel_id and channel_id.startswith("D"):
+            oldest = "{0:.6f}".format(float(current_ts or 0) - DM_MEMORY_SECONDS) if current_ts else None
+            kwargs = {"channel": channel_id, "limit": 12}
+            if oldest:
+                kwargs["oldest"] = oldest
+            res = client.conversations_history(**kwargs)
+            msgs = [m for m in reversed(res.get("messages", [])) if not m.get("thread_ts") or m.get("thread_ts") == m.get("ts")]
+            return _history_from_messages(msgs, current_ts)
+    except Exception as e:
+        key = str(e)[:60]
+        if key not in _HISTORY_WARNED:
+            _HISTORY_WARNED.add(key)
+            print("[이전 대화 불러오기 생략] 슬랙 앱에 대화 읽기 권한이 없을 수 있습니다:", str(e)[:200])
+    return []
+
+
+def _feedback_blocks(user_query, ai_answer):
+    payload = json.dumps({"q": (user_query or "")[:300], "a": extract_one_line_conclusion(ai_answer)[:300]},
+                         ensure_ascii=False)
+    return [
+        {"type": "section", "text": {"type": "mrkdwn", "text": "이 답변이 도움이 되었나요? 눌러 주시면 개선에 반영합니다."}},
+        {"type": "actions", "block_id": "bf_feedback", "elements": [
+            {"type": "button", "action_id": "bf_feedback_good", "text": {"type": "plain_text", "text": "👍 도움 됨"},
+             "value": payload[:1990]},
+            {"type": "button", "action_id": "bf_feedback_bad", "text": {"type": "plain_text", "text": "👎 부족함"},
+             "value": payload[:1990]},
+        ]},
+    ]
+
+
 def convert_md_to_slack_mrkdwn(md_text):
     text = md_text or ""
     text = re.sub(r'^#{1,4}\s*(.+)$', r'*\1*', text, flags=re.MULTILINE)
@@ -129,7 +198,7 @@ def split_text_for_slack(text, max_len=2600):
     return chunks
 
 
-def post_answer_to_main_channel(client, channel_id, status_ts, user_query, ai_answer, manual_ctx=""):
+def post_answer_to_main_channel(client, channel_id, status_ts, user_query, ai_answer, manual_ctx="", thread_ts=None):
     slack_formatted = convert_md_to_slack_mrkdwn(ai_answer)
     chunks = split_text_for_slack(slack_formatted, max_len=2600)
     total_c = len(chunks)
@@ -148,14 +217,14 @@ def post_answer_to_main_channel(client, channel_id, status_ts, user_query, ai_an
                 text=first_body
             )
         except Exception:
-            client.chat_postMessage(channel=channel_id, text=first_body)
+            client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=first_body)
     else:
-        client.chat_postMessage(channel=channel_id, text=first_body)
+        client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=first_body)
 
     for idx in range(1, total_c):
         part_text = "*[BF AI 실무 가이드 답변 ({0}/{1})]*\n\n{2}".format(idx + 1, total_c, chunks[idx])
         try:
-            client.chat_postMessage(channel=channel_id, text=part_text)
+            client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=part_text)
         except Exception:
             pass
 
@@ -163,6 +232,7 @@ def post_answer_to_main_channel(client, channel_id, status_ts, user_query, ai_an
         md_bytes = ai_answer.encode("utf-8-sig")
         client.files_upload_v2(
             channel=channel_id,
+            thread_ts=thread_ts,
             content=md_bytes,
             filename="BF_AI_실무가이드_상세전문.md",
             title="BF_AI_실무가이드_상세전문.md",
@@ -178,9 +248,15 @@ def post_answer_to_main_channel(client, channel_id, status_ts, user_query, ai_an
         for r_fname, r_fpath in ref_files:
             lines.append("• `{0}`\n  `{1}`".format(r_fname, r_fpath))
         try:
-            client.chat_postMessage(channel=channel_id, text="\n".join(lines))
+            client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text="\n".join(lines))
         except Exception:
             pass
+
+    try:
+        client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text="이 답변이 도움이 되었나요?",
+                                blocks=_feedback_blocks(user_query, ai_answer))
+    except Exception as e:
+        print("[피드백 버튼 표시 실패]:", str(e)[:200])
 
 
 def run_async_qa_pipeline(
@@ -193,7 +269,9 @@ def run_async_qa_pipeline(
     requester_display="슬랙사용자",
     task_type="AI 자동 통합 검색",
     applied_filter="전체 분류",
-    raw_user_query=None
+    raw_user_query=None,
+    thread_ts=None,
+    chat_history=None
 ):
     shown_query = (raw_user_query or synthesized_query)[:180]
 
@@ -220,9 +298,11 @@ def run_async_qa_pipeline(
             task_type=task_type,
             applied_filter=applied_filter,
             raw_user_query=raw_user_query if raw_user_query else synthesized_query,
-            on_partial=show_partial
+            on_partial=show_partial,
+            chat_history=chat_history
         )
-        post_answer_to_main_channel(client, channel_id, status_ts, raw_user_query or synthesized_query, ans, manual_ctx=m_ctx)
+        post_answer_to_main_channel(client, channel_id, status_ts, raw_user_query or synthesized_query, ans,
+                                    manual_ctx=m_ctx, thread_ts=thread_ts)
     except Exception as e:
         if re.search(r"503|UNAVAILABLE|429|RESOURCE_EXHAUSTED|timed out|read operation", str(e), re.IGNORECASE):
             err_txt = "*[안내]* 지금 AI 모델 사용량이 많아 답변을 만들지 못했습니다. 1~2분 뒤 다시 질문해 주세요."
@@ -234,7 +314,7 @@ def run_async_qa_pipeline(
                 return
             except Exception:
                 pass
-        client.chat_postMessage(channel=channel_id, text=err_txt)
+        client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=err_txt)
 
 
 def build_bf_assistant_modal():
@@ -430,14 +510,20 @@ def handle_app_mention(event, client):
     req_disp = resolve_slack_user_display(client, user_id)
     chan_disp = resolve_slack_channel_display(client, channel_id, user_display=req_disp)
 
+    # 답변은 질문한 메시지의 스레드에 단다. 이미 스레드 안에서 물었다면 그 스레드의 앞 대화를 기억한다.
+    thread_ts = event.get("thread_ts") or event.get("ts")
+    history = fetch_conversation_history(client, channel_id, event.get("thread_ts"), event.get("ts")) if event.get("thread_ts") else []
+
     res = client.chat_postMessage(
         channel=channel_id,
+        thread_ts=thread_ts,
         text="*사내 자료를 찾고 있습니다. 답변이 작성되는 대로 이 메시지에 바로 표시됩니다.*\n> *요청 내용:* {0}".format(raw_text)
     )
     status_ts = res.get("ts")
     t = threading.Thread(
         target=run_async_qa_pipeline,
         args=(client, channel_id, status_ts, raw_text, None, chan_disp, req_disp, "AI 자동 통합 검색", "전체 분류", raw_text),
+        kwargs={"thread_ts": thread_ts, "chat_history": history},
         daemon=True
     )
     t.start()
@@ -459,17 +545,60 @@ def handle_direct_message(event, client):
     req_disp = resolve_slack_user_display(client, user_id)
     chan_disp = resolve_slack_channel_display(client, channel_id, user_display=req_disp)
 
+    # DM은 스레드 안에서 물으면 그 스레드에, 아니면 대화창에 바로 답하고 최근 30분 대화를 기억한다.
+    thread_ts = event.get("thread_ts")
+    history = fetch_conversation_history(client, channel_id, thread_ts, event.get("ts"))
+
     res = client.chat_postMessage(
         channel=channel_id,
+        thread_ts=thread_ts,
         text="*사내 자료를 찾고 있습니다. 답변이 작성되는 대로 이 메시지에 바로 표시됩니다.*\n> *요청 내용:* {0}".format(user_text)
     )
     status_ts = res.get("ts")
     t = threading.Thread(
         target=run_async_qa_pipeline,
         args=(client, channel_id, status_ts, user_text, None, chan_disp, req_disp, "AI 자동 통합 검색", "전체 분류", user_text),
+        kwargs={"thread_ts": thread_ts, "chat_history": history},
         daemon=True
     )
     t.start()
+
+
+def _handle_feedback(ack, body, client, rating):
+    ack()
+    action = (body.get("actions") or [{}])[0]
+    try:
+        payload = json.loads(action.get("value") or "{}")
+    except Exception:
+        payload = {}
+    user = body.get("user", {})
+    channel_id = (body.get("channel") or {}).get("id", "")
+    req_disp = resolve_slack_user_display(client, user.get("id"), fallback_name=user.get("username") or user.get("name", ""))
+    chan_disp = resolve_slack_channel_display(client, channel_id, user_display=req_disp)
+    threading.Thread(
+        target=log_answer_feedback,
+        args=(rating, payload.get("q", ""), payload.get("a", ""), req_disp, chan_disp),
+        daemon=True
+    ).start()
+    msg = body.get("message") or {}
+    done = "{0} {1}님 의견 감사합니다.{2}".format(
+        "👍" if rating == "good" else "👎", req_disp.split(" (")[0],
+        "" if rating == "good" else " 부족한 점을 이 스레드에 저를 멘션해서 남겨 주시면 다시 찾아볼게요.")
+    try:
+        client.chat_update(channel=channel_id, ts=msg.get("ts"), text=done,
+                           blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": done}}])
+    except Exception as e:
+        print("[피드백 메시지 갱신 실패]:", str(e)[:200])
+
+
+@app.action("bf_feedback_good")
+def handle_feedback_good(ack, body, client):
+    _handle_feedback(ack, body, client, "good")
+
+
+@app.action("bf_feedback_bad")
+def handle_feedback_bad(ack, body, client):
+    _handle_feedback(ack, body, client, "bad")
 
 
 if __name__ == "__main__":

@@ -482,6 +482,200 @@ def infer_default_task_from_folder(rel_folder, is_output):
     return ["설계검토" if is_output else "표준세팅/가이드"]
 
 
+EXCEL_MAX_ROWS = 1500
+EXCEL_BLOCK_CHARS = 1000
+
+
+def _cell_text(c):
+    if c is None:
+        return ""
+    if isinstance(c, float):
+        c = int(c) if c.is_integer() else round(c, 3)
+    return str(c).replace("\n", " ").strip()
+
+
+def excel_sheet_blocks(sheet_name, rows):
+    """
+    엑셀 시트를 검색용 블록으로 나눈다.
+    표 머리글(항목명 행)을 찾아 블록마다 앞에 붙여서, 잘린 조각만 봐도 각 숫자가 무슨 항목인지 알 수 있게 한다.
+    반환: [("시트:이름 (행 a~b)", 텍스트), ...]
+    """
+    lines = []
+    for r_idx, r in enumerate(rows, 1):
+        if r_idx > EXCEL_MAX_ROWS:
+            break
+        cells = [_cell_text(c) for c in r]
+        while cells and not cells[-1]:
+            cells.pop()
+        if any(cells):
+            lines.append((r_idx, cells))
+    if not lines:
+        return []
+
+    # 앞쪽 15행 중 글자(항목명) 칸이 가장 많은 행을 머리글로 본다
+    header, best = None, 2
+    for r_idx, cells in lines[:15]:
+        filled = [c for c in cells if c]
+        texty = [c for c in filled if not re.fullmatch(r"[-+0-9.,%\s]+", c)]
+        if len(texty) > best and len(texty) >= int(len(filled) * 0.7):
+            header, best = (r_idx, cells), len(texty)
+
+    head_txt = ""
+    if header:
+        head_txt = "[항목] " + " | ".join(c for c in header[1] if c)
+    body = [(i, c) for i, c in lines if not header or i != header[0]]
+
+    blocks, cur, cur_len, start = [], [], 0, None
+    prefix = "[시트] {0}\n{1}".format(sheet_name, head_txt + "\n" if head_txt else "")
+    for r_idx, cells in body:
+        txt = " | ".join(cells)
+        if cur and cur_len + len(txt) > EXCEL_BLOCK_CHARS:
+            blocks.append(("시트:{0} (행 {1}~{2})".format(sheet_name, start, prev), prefix + "\n".join(cur)))
+            cur, cur_len, start = [], 0, None
+        if start is None:
+            start = r_idx
+        cur.append(txt)
+        cur_len += len(txt) + 1
+        prev = r_idx
+    if cur:
+        blocks.append(("시트:{0} (행 {1}~{2})".format(sheet_name, start, prev), prefix + "\n".join(cur)))
+    return blocks
+
+
+_RFA_FOLDER_LABELS = ("건축", "구조", "MEP", "가설", "부대토목", "주석", "공통")
+
+
+_RFA_INFO_CACHE = {}
+
+
+def parse_rfa_family(file_path, rel_path=""):
+    """
+    레빗 패밀리(.rfa) 안의 PartAtom(XML) 정보를 레빗 없이 읽는다.
+    반환: dict(name, category, revit_version, version_folder, discipline, types, manufacturers, family_params) 또는 None
+    """
+    import olefile
+    import xml.etree.ElementTree as ET
+
+    if not olefile.isOleFile(file_path):
+        return None
+    with olefile.OleFileIO(file_path) as ole:
+        if not ole.exists("PartAtom"):
+            return None
+        raw = ole.openstream("PartAtom").read()
+    root = ET.fromstring(raw.decode("utf-8", "replace").strip())
+    ns = {"a": "http://www.w3.org/2005/Atom", "A": "urn:schemas-autodesk-com:partatom"}
+
+    def local(tag):
+        return tag.split("}", 1)[-1]
+
+    def param(el):
+        name = el.get("displayName") or local(el.tag).replace("_", " ")
+        val = (el.text or "").strip()
+        return name, val, (el.get("units") or "")
+
+    cats = [c.findtext("a:term", default="", namespaces=ns) for c in root.findall("a:category", ns)]
+    rel_parts = (rel_path or "").replace("\\", "/").split("/")
+
+    fam_params = []
+    for grp in root.findall(".//A:features/A:feature/A:group", ns):
+        g_title = grp.findtext("A:title", default="", namespaces=ns)
+        for el in grp:
+            if local(el.tag) == "title":
+                continue
+            name, val, unit = param(el)
+            if val:
+                fam_params.append("{0}{1}={2}{3}".format(g_title + ": " if g_title else "", name, val, unit))
+
+    types, makers = [], []
+    for part in root.findall(".//A:family/A:part", ns):
+        t_name = (part.findtext("a:title", default="", namespaces=ns) or "").strip()
+        vals = []
+        for el in part:
+            if local(el.tag) == "title":
+                continue
+            name, val, unit = param(el)
+            if not val:
+                continue
+            vals.append("{0}={1}{2}".format(name, val, unit))
+            if name in ("제조업체", "Manufacturer") and val not in makers:
+                makers.append(val)
+        types.append((t_name, vals))
+
+    return {
+        "name": (root.findtext("a:title", default="", namespaces=ns) or "").strip()
+                or os.path.splitext(os.path.basename(file_path))[0],
+        "category": next((c for c in cats if c and not re.fullmatch(r"[0-9.]+", c)), ""),
+        "revit_version": root.findtext(".//A:product-version", default="", namespaces=ns) or "",
+        "version_folder": next((p for p in rel_parts if p.lower().startswith("ver_")), ""),
+        "discipline": next((p for p in rel_parts if p in _RFA_FOLDER_LABELS), ""),
+        "types": types,
+        "manufacturers": makers,
+        "family_params": fam_params,
+    }
+
+
+FAMILY_SHEET_TITLE = "레빗_패밀리_목록"
+FAMILY_SHEET_HEADERS = ["패밀리명", "분야", "레빗버전", "보관폴더", "카테고리", "유형수", "유형목록",
+                        "제조사", "주요매개변수", "크기(MB)", "수정일", "서버경로"]
+
+
+def family_info_summary(info):
+    return {
+        "패밀리명": info["name"],
+        "분야": info["discipline"],
+        "레빗버전": info["revit_version"],
+        "보관폴더": info["version_folder"],
+        "카테고리": info["category"],
+        "유형수": len(info["types"]),
+        "유형목록": ", ".join(t for t, _ in info["types"])[:500],
+        "제조사": ", ".join(info["manufacturers"]),
+        "주요매개변수": "; ".join(info["family_params"])[:500],
+    }
+
+
+def family_sheet_rows(catalog_items):
+    """카탈로그 중 레빗 패밀리만 골라 '레빗_패밀리_목록' 시트 행으로 만든다."""
+    rows = []
+    for it in catalog_items:
+        if not str(it.get("file_name", "")).lower().endswith(".rfa"):
+            continue
+        fi = it.get("family_info")
+        if not fi:
+            try:
+                info = parse_rfa_family(it.get("server_path", ""), rel_path=it.get("rel_path", ""))
+                fi = family_info_summary(info) if info else None
+            except Exception:
+                fi = None
+        fi = fi or {"패밀리명": os.path.splitext(it.get("file_name", ""))[0]}
+        rows.append([fi.get(h, "") for h in FAMILY_SHEET_HEADERS[:9]] +
+                    [it.get("size_mb", ""), it.get("modified_at", ""), it.get("server_path", "")])
+    rows.sort(key=lambda r: (str(r[2]), str(r[1]), str(r[0])))
+    return rows
+
+
+def rfa_family_blocks(file_path, rel_path=""):
+    """패밀리 정보를 검색용 설명문 한 덩어리로 만든다. (3D 형상은 넣지 않음)"""
+    info = parse_rfa_family(file_path, rel_path=rel_path)
+    if not info:
+        return []
+    _RFA_INFO_CACHE[file_path] = info
+    lines = [
+        "[레빗 패밀리] {0}".format(info["name"]),
+        "카테고리: {0}".format(info["category"] or "미상"),
+        "레빗 버전: {0}{1}".format(info["revit_version"] or "미상",
+                                  " (보관 폴더 {0})".format(info["version_folder"]) if info["version_folder"] else ""),
+        "분야 폴더: {0}".format(info["discipline"] or "미분류"),
+    ]
+    if info["manufacturers"]:
+        lines.append("제조사: {0}".format(", ".join(info["manufacturers"])))
+    lines.append("유형(타입) {0}개".format(len(info["types"])))
+    for t_name, vals in info["types"][:40]:
+        lines.append("- {0}: {1}".format(t_name, ", ".join(vals[:20])) if vals else "- {0}".format(t_name))
+    if info["family_params"]:
+        lines.append("패밀리 매개변수: " + "; ".join(info["family_params"][:30]))
+    return [("패밀리 정보", "\n".join(lines)[:1150])]
+
+
 def extract_file_evidence(file_path, rel_folder="", rel_path=""):
     """
     [1순위 현장·근거 일치 정밀 추출기]
@@ -673,13 +867,7 @@ def extract_file_evidence(file_path, rel_folder="", rel_path=""):
             import openpyxl
             wb = openpyxl.load_workbook(file_path, data_only=True)
             for sname in wb.sheetnames:
-                ws = wb[sname]
-                s_lines = [sname]
-                for r in list(ws.iter_rows(values_only=True))[:200]:
-                    if any(c is not None for c in r):
-                        s_lines.append(" | ".join(["" if c is None else str(c) for c in r]))
-                if len(s_lines) > 1:
-                    page_blocks.append(("시트:{0}".format(sname), "\n".join(s_lines)))
+                page_blocks.extend(excel_sheet_blocks(sname, wb[sname].iter_rows(values_only=True)))
 
             full_xl_txt = "\n".join([b[1] for b in page_blocks])
             head_xl_txt = full_xl_txt[:1500]
@@ -709,6 +897,9 @@ def extract_file_evidence(file_path, rel_folder="", rel_path=""):
                     is_sales_presentable=True,
                     rel_path=rel_key,
                 )
+
+        elif ext == ".rfa":
+            page_blocks.extend(rfa_family_blocks(file_path, rel_path=rel_key))
 
         elif ext in {".txt", ".csv"}:
             for enc in ("utf-8-sig", "utf-16", "cp949"):
@@ -1171,6 +1362,14 @@ def analyze_archive_file(full_path, fname, rel_path, rel_folder, size_mb, mtime_
         ),
         "drive_link": full_path
     }
+    if ext_low == ".rfa":
+        fam = _RFA_INFO_CACHE.pop(full_path, None)
+        if fam:
+            item["family_info"] = family_info_summary(fam)
+            fi = item["family_info"]
+            item["description"] = "[레빗 패밀리 | {0} | {1}] {2} / 유형 {3}개{4}".format(
+                fi["분야"] or "미분류", fi["레빗버전"] or "미상", fi["카테고리"] or "카테고리 미상",
+                fi["유형수"], " / 제조사 " + fi["제조사"] if fi["제조사"] else "")
     return item, page_blocks, slide_records, quantity_records, is_output
 
 
@@ -1407,6 +1606,16 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
                     ]
                     ws2.clear()
                     ws2.update(range_name="A1", values=[v_headers] + vdb_summary_rows)
+
+            fam_rows = family_sheet_rows(all_catalog_items)
+            if fam_rows:
+                try:
+                    ws_f = sh.worksheet(FAMILY_SHEET_TITLE)
+                except Exception:
+                    ws_f = sh.add_worksheet(title=FAMILY_SHEET_TITLE, rows=str(len(fam_rows) + 50), cols=str(len(FAMILY_SHEET_HEADERS)))
+                ws_f.clear()
+                ws_f.update(range_name="A1", values=[FAMILY_SHEET_HEADERS] + fam_rows)
+                print("[시트 갱신] 레빗 패밀리 {0}개를 '{1}' 탭에 기록".format(len(fam_rows), FAMILY_SHEET_TITLE))
 
             sheet_updated = True
         except Exception as e:
