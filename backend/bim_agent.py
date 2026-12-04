@@ -219,11 +219,15 @@ embeddings = _vector_store.make_embeddings(GOOGLE_API_KEY)
 
 
 def warm_up_embeddings():
-    """봇 시작 시 임베딩 모델을 미리 올려 첫 질문이 느려지지 않게 한다."""
+    """봇 시작 시 임베딩·재정렬 모델과 키워드 색인을 미리 올려 첫 질문이 느려지지 않게 한다."""
     try:
         embeddings.embed_query("warm up")
     except Exception as e:
         print("[임베딩 모델 준비 실패]:", e)
+    try:
+        _HYBRID.warm_up()
+    except Exception as e:
+        print("[검색 색인 준비 실패]:", e)
 
 
 def init_safe_chroma_client():
@@ -243,6 +247,9 @@ def init_safe_chroma_client():
 
 
 chroma_client, collection, CHROMA_PATH = init_safe_chroma_client()
+
+from backend.hybrid_search import HybridSearcher  # noqa: E402
+_HYBRID = HybridSearcher(lambda: get_collection(), lambda q: embeddings.embed_query(q))
 
 gc = None
 sh = None
@@ -754,30 +761,6 @@ def get_vector_db_status():
         return [], []
 
 
-def compute_hybrid_score(query, doc_text, meta, vector_dist):
-    tokens = [t.lower() for t in re.findall(r'[a-zA-Z0-9가-힣]{2,}', query)]
-    if not tokens:
-        return vector_dist
-
-    doc_lower = (doc_text or "").lower()
-    fname_lower = str(meta.get("file_name", "")).lower()
-    topic_lower = str(meta.get("setup_topic", "")).lower()
-
-    lexical_bonus = 0.0
-    for tok in tokens:
-        if tok in doc_lower:
-            lexical_bonus += 0.035
-        if tok in fname_lower:
-            lexical_bonus += 0.045
-        if tok in topic_lower:
-            lexical_bonus += 0.025
-
-    if meta.get("chunk_type") in {"양식및산출기준", "세팅기준데이터", "사내서버아웃풋"}:
-        lexical_bonus += 0.05
-
-    return max(0.0, vector_dist - min(lexical_bonus, 0.25))
-
-
 def lexical_fallback_search(col, query, top_k=8, effective_manuals=None, target_category=None):
     docs = []
     metas = []
@@ -885,119 +868,49 @@ def lexical_fallback_search(col, query, top_k=8, effective_manuals=None, target_
     return "\n\n".join(context_list) if context_list else "관련 매뉴얼 내용을 찾을 수 없습니다."
 
 
+def _format_search_results(results):
+    lines = []
+    for n, (doc, meta, _score) in enumerate(results, 1):
+        lines.append(
+            "--- [조각 #{0} | 문서: {1} ({2}) | 분류: {3} | 태그: {4}] ---\n내용: {5}\n사내서버 경로: {6}".format(
+                n, meta.get("file_name", "알 수 없는 파일"), meta.get("location", ""),
+                meta.get("doc_category", "미분류"), meta.get("setup_topic", "일반"), doc, meta.get("drive_link", "")
+            )
+        )
+    return "\n\n".join(lines)
+
+
 def search_manuals(query, top_k=8, target_manuals=None, target_category=None):
+    """
+    키워드 검색 + 의미 검색 + 재정렬(backend/hybrid_search.py).
+    예전에는 질문에 파일명 일부가 들어 있으면 그 파일들로만 검색 범위를 좁혔는데,
+    엉뚱한 파일로 좁혀지는 문제가 있어 없앴다. 파일명은 키워드 검색에 함께 반영된다.
+    """
     global _EMBED_QUOTA_COOLDOWN_UNTIL
     col = get_collection()
+    if not col:
+        return lexical_fallback_search(col, query, top_k=top_k, effective_manuals=target_manuals, target_category=target_category)
 
-    all_indexed_files = get_indexed_manual_list()
-    auto_matched_files = []
-    if not target_manuals:
-        q_clean = re.sub(r'[^a-z0-9가-힣]', '', query.lower())
-        for fname in all_indexed_files:
-            fname_tokens = [re.sub(r'[^a-z0-9가-힣]', '', t.lower()) for t in fname.rsplit('.', 1)[0].split() if len(t) >= 2]
-            for token in fname_tokens:
-                if token not in {'비아이엠팩토리', '가이드북', '검토보고', '통합', 'skep'} and len(token) >= 2 and token in q_clean:
-                    auto_matched_files.append(fname)
-                    break
-
-    effective_manuals = target_manuals if target_manuals else (auto_matched_files if len(auto_matched_files) >= 2 else None)
-
-    if not col or time.time() < _EMBED_QUOTA_COOLDOWN_UNTIL:
-        return lexical_fallback_search(col, query, top_k=top_k, effective_manuals=effective_manuals, target_category=target_category)
+    query_vector = None
+    if time.time() >= _EMBED_QUOTA_COOLDOWN_UNTIL:
+        try:
+            query_vector = embeddings.embed_query(query)
+        except Exception as e:
+            err_msg = str(e)
+            if "PerDay" in err_msg or "limit: 1000" in err_msg:
+                _EMBED_QUOTA_COOLDOWN_UNTIL = time.time() + 3600.0
+            elif "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+                _EMBED_QUOTA_COOLDOWN_UNTIL = time.time() + 65.0
 
     try:
-        query_vector = embeddings.embed_query(query)
+        results = _HYBRID.search(query, top_k=top_k, target_files=target_manuals,
+                                 query_vector=query_vector, use_dense=query_vector is not None)
     except Exception as e:
-        err_msg = str(e)
-        if "PerDay" in err_msg or "limit: 1000" in err_msg:
-            _EMBED_QUOTA_COOLDOWN_UNTIL = time.time() + 3600.0
-        elif "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
-            _EMBED_QUOTA_COOLDOWN_UNTIL = time.time() + 65.0
-        return lexical_fallback_search(col, query, top_k=top_k, effective_manuals=effective_manuals, target_category=target_category)
-
-    context_list = []
-    if effective_manuals and len(effective_manuals) >= 1:
-        per_doc_k = max(3, top_k // len(effective_manuals))
-        chunk_counter = 1
-        for fname in effective_manuals:
-            try:
-                res = col.query(
-                    query_embeddings=[query_vector],
-                    n_results=per_doc_k * 2,
-                    where={"file_name": fname},
-                    include=["documents", "metadatas", "distances"]
-                )
-                if res and res['documents'] and res['documents'][0]:
-                    candidates = []
-                    for i, doc in enumerate(res['documents'][0]):
-                        meta = res['metadatas'][0][i]
-                        dist = res['distances'][0][i] if 'distances' in res and res['distances'] else 0.0
-                        h_score = compute_hybrid_score(query, doc, meta, dist)
-                        candidates.append((h_score, dist, doc, meta))
-                    candidates.sort(key=lambda x: x[0])
-
-                    for h_score, dist, doc, meta in candidates[:per_doc_k]:
-                        cat = meta.get("doc_category", "미분류")
-                        stopic = meta.get("setup_topic", "일반")
-                        loc = meta.get("location", "")
-                        link = meta.get("drive_link", "")
-                        context_list.append(
-                            "--- [조각 #{0} | 문서: {1} ({2}) | 분류: {3} | 태그: {4}] ---\n내용: {5}\n사내서버 경로: {6}".format(
-                                chunk_counter, fname, loc, cat, stopic, doc, link
-                            )
-                        )
-                        chunk_counter += 1
-            except Exception:
-                continue
-        if context_list:
-            return "\n\n".join(context_list)
-        if target_manuals:
-            return lexical_fallback_search(col, query, top_k=top_k, effective_manuals=effective_manuals, target_category=target_category)
-        # 파일명 자동 매칭으로 고른 문서에서 못 찾았으면 전체 문서에서 다시 찾는다
-        effective_manuals = None
-
-    try:
-        results = col.query(
-            query_embeddings=[query_vector],
-            n_results=24,
-            include=["documents", "metadatas", "distances"]
-        )
-    except Exception:
-        return lexical_fallback_search(col, query, top_k=top_k, effective_manuals=effective_manuals, target_category=target_category)
-
-    if results and results['documents'] and results['documents'][0]:
-        scored_candidates = []
-        for i, doc in enumerate(results['documents'][0]):
-            meta = results['metadatas'][0][i]
-            dist = results['distances'][0][i] if 'distances' in results and results['distances'] else 0.0
-            h_score = compute_hybrid_score(query, doc, meta, dist)
-            scored_candidates.append((h_score, dist, doc, meta))
-
-        scored_candidates.sort(key=lambda x: x[0])
-        doc_quota = {}
-        chunk_counter = 1
-        for h_score, dist, doc, meta in scored_candidates:
-            fname = meta.get("file_name", "알 수 없는 파일")
-            if doc_quota.get(fname, 0) >= 3:
-                continue
-            doc_quota[fname] = doc_quota.get(fname, 0) + 1
-            cat = meta.get("doc_category", "미분류")
-            stopic = meta.get("setup_topic", "일반")
-            loc = meta.get("location", "")
-            link = meta.get("drive_link", "")
-
-            context_list.append(
-                "--- [조각 #{0} | 문서: {1} ({2}) | 분류: {3} | 태그: {4}] ---\n내용: {5}\n사내서버 경로: {6}".format(
-                    chunk_counter, fname, loc, cat, stopic, doc, link
-                )
-            )
-            chunk_counter += 1
-            if len(context_list) >= top_k:
-                break
-
-    if context_list:
-        return "\n\n".join(context_list)
-    return lexical_fallback_search(col, query, top_k=top_k, effective_manuals=effective_manuals, target_category=target_category)
+        print("[하이브리드 검색 실패, 키워드 검색으로 대체]:", str(e)[:200])
+        results = []
+    if results:
+        return _format_search_results(results)
+    return lexical_fallback_search(col, query, top_k=top_k, effective_manuals=target_manuals, target_category=target_category)
 
 
 def search_bim_files(query):
@@ -1072,7 +985,11 @@ def get_ai_response(
         "1. 발주처 지침서(조달청, LH 등)의 기준과 당사(비아이엠팩토리)가 실제 수행한 사내 프로젝트 산출물(검토보고서, 수량산출서 등)을 명확히 구분하여 설명하세요.\n"
         "2. 어려운 전문 용어(예: 공유 매개변수, LOD, NWC, 일위대가, BOQ, 간섭체크 등)가 등장하면 신입사원 눈높이에 맞춰 괄호 안에 쉬운 부연 설명을 덧붙이세요.\n"
         "3. 여러 항목이나 프로젝트 사례를 비교할 때는 마크다운 표(| 항목 | 내용 |)를 적극 활용하세요.\n"
-        "4. 반드시 아래의 4개 섹션 제목(■ 1 ~ ■ 4)을 사용하여 답변을 구조화하세요:\n\n"
+        "4. [근거 표시] 사내 문서에서 가져온 기준·수치·사례 문장 끝에는 근거를 [문서명 위치] 형식으로 붙이세요. "
+        "문서명과 위치는 각 조각 머리글의 '문서: 파일명 (위치)'를 그대로 쓰세요. 예: [LH공동주택BIM실무요령_240318.pdf p.32]\n"
+        "5. [자료에 없는 내용] 제공된 사내 문서에서 확인되지 않는 내용은 지어내지 말고 '사내 자료에서 확인되지 않음'이라고 분명히 쓰세요. "
+        "일반적인 BIM 지식으로 보충할 때는 문장 끝에 '(일반 지식, 사내 자료 아님)'이라고 표시하세요. 파일명·수치·페이지는 절대 만들어 내지 마세요.\n"
+        "6. 반드시 아래의 4개 섹션 제목(■ 1 ~ ■ 4)을 사용하여 답변을 구조화하세요:\n\n"
         "■ 1. 한 줄 핵심 결론\n"
         "■ 2. 상세 기준 및 프로젝트 수행 사례 정리\n"
         "■ 3. 실무 적용 진행 순서 (Step-by-Step)\n"
