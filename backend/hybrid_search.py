@@ -22,6 +22,8 @@ RERANK_CANDIDATES = int(os.getenv("RERANK_CANDIDATES") or 30)
 RERANK_MAX_CHARS = int(os.getenv("RERANK_MAX_CHARS") or 1500)
 PER_DOC_LIMIT = 3
 INDEX_TTL_SECONDS = 600
+FAMILY_PENALTY = 0.5
+FAMILY_QUERY_RE = re.compile(r"패밀리|family|rfa|라이브러리|레빗\s*객체", re.IGNORECASE)
 
 _TOKEN_RE = re.compile(r"[가-힣]+|[a-z0-9]+(?:[.\-][a-z0-9]+)*")
 
@@ -185,6 +187,11 @@ class HybridSearcher:
             except Exception as e:
                 print("[의미 검색 생략]:", str(e)[:200])
 
+        # 레빗 패밀리 설명(1,500여 개)은 패밀리를 찾는 질문이 아니면 보고서·지침보다 뒤로 미룬다
+        if not FAMILY_QUERY_RE.search(query):
+            for i in list(fused):
+                if (idx.metas[i] or {}).get("file_ext") == "rfa":
+                    fused[i] *= FAMILY_PENALTY
         ranked = sorted(fused.items(), key=lambda x: x[1], reverse=True)
         head = ranked[:RERANK_CANDIDATES]
         texts = ["{0}\n{1}".format(idx.metas[i].get("file_name", ""), (idx.docs[i] or "")[:RERANK_MAX_CHARS]) for i, _ in head]

@@ -671,8 +671,7 @@ def rfa_family_blocks(file_path, rel_path=""):
     lines.append("유형(타입) {0}개".format(len(info["types"])))
     for t_name, vals in info["types"][:40]:
         lines.append("- {0}: {1}".format(t_name, ", ".join(vals[:20])) if vals else "- {0}".format(t_name))
-    if info["family_params"]:
-        lines.append("패밀리 매개변수: " + "; ".join(info["family_params"][:30]))
+    # 패밀리 매개변수(공유·작업 기준면 등 대부분 레빗 기본 설정값)는 검색에 방해가 되어 시트에만 기록한다
     return [("패밀리 정보", "\n".join(lines)[:1150])]
 
 
