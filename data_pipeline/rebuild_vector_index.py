@@ -104,6 +104,14 @@ def main():
         print("[{0}/{1}] {2} - 조각 {3}개".format(idx, len(files), fname, len(ids)), flush=True)
         if args.dry_run:
             continue
+        # 조각 나누는 방식이 바뀌어 조각 수가 줄었으면 남는 예전 조각을 지운다
+        try:
+            old = col.get(where={"drive_link": full_path}, include=[])
+            extra = [cid for cid in old.get("ids", []) if cid not in set(ids)]
+            if extra:
+                col.delete(ids=extra)
+        except Exception:
+            pass
         stats = vector_store.upsert_chunks(col, embeddings, ids, docs, metas)
         totals["embedded"] += stats["embedded"]
         totals["skipped"] += stats["skipped"]

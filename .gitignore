@@ -58,3 +58,5 @@ service_account_key.json
 
 # Local Vector DB Folder (대용량 파일)
 vector_db/
+# 슬랙 답변 피드백 기록 (PC 로컬)
+logs/
