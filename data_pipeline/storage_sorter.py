@@ -85,7 +85,7 @@ def classify(file_name, site_folder=""):
     if ext in VIDEO_EXTS:
         return F08, "영상(공정·시뮬레이션)", False
     if ext in IMAGE_EXTS:
-        project = site_folder.strip() if site_folder else ""
+        project = project_name_of(site_folder)
         if not project:
             return IMAGE_DIR, "이미지: 프로젝트명 하위폴더 지정 필요", True
         return IMAGE_DIR + "/" + _safe_dir_name(project), "이미지 → 프로젝트명 하위폴더", False
@@ -122,6 +122,16 @@ def classify(file_name, site_folder=""):
     if ext in DOC_EXTS:
         return F04, "파일명으로 판단 어려움, 보고서로 추정", True
     return "", "파일명으로 판단 어려움", True
+
+
+def project_name_of(site_folder):
+    """현장 폴더명 '발주처_현장명'에서 발주처를 뺀 현장명. 밑줄이 없으면 그대로 쓴다."""
+    name = (site_folder or "").strip()
+    if "_" in name:
+        rest = name.split("_", 1)[1].strip()
+        if rest:
+            return rest
+    return name
 
 
 def _safe_dir_name(name):

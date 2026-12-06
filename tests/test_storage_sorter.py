@@ -42,7 +42,9 @@ class TestClassify(unittest.TestCase):
         self.check("모델.rvt", ss.BIMFILE)
 
     def test_image_goes_to_project_subfolder(self):
-        self.check("01_구조.jpg", ss.IMAGE_DIR + "/발주처_현장명", site="발주처_현장명")
+        self.check("01_구조.jpg", ss.IMAGE_DIR + "/현장명", site="발주처_현장명")
+        self.check("01_구조.jpg", ss.IMAGE_DIR + "/KT 경북 클라우드_DC", site="CJ대한통운_KT 경북 클라우드_DC")
+        self.check("01_구조.jpg", ss.IMAGE_DIR + "/현장명만", site="현장명만")
         self.check("01_구조.jpg", ss.IMAGE_DIR, site="", review=True)
 
     def test_uncertain_cases_need_review(self):
@@ -92,8 +94,8 @@ class TestPlanAndApply(unittest.TestCase):
         self.assertEqual(r["사본_보고서.pdf"]["판단"], ss.ACTION_DUP)
         self.assertEqual(r["사본_보고서.pdf"]["동일본"], ss.F04 + "/기존 보고서.pdf")
         self.assertEqual((r["이름겹침 보고서.pdf"]["판단"], r["이름겹침 보고서.pdf"]["실행"]), (ss.ACTION_REVIEW, "N"))
-        self.assertEqual(r["01_뷰.jpg"]["대상폴더"], ss.IMAGE_DIR + "/A사_현장")
-        self.assertEqual(r["01_뷰.jpg"]["새폴더"], ss.IMAGE_DIR + "/A사_현장")
+        self.assertEqual(r["01_뷰.jpg"]["대상폴더"], ss.IMAGE_DIR + "/현장")
+        self.assertEqual(r["01_뷰.jpg"]["새폴더"], ss.IMAGE_DIR + "/현장")
         self.assertEqual(r["알수없음.zip"]["실행"], "N")
 
     def test_plan_roundtrip_and_apply(self):
@@ -107,7 +109,7 @@ class TestPlanAndApply(unittest.TestCase):
         f04 = os.path.join(self.archive, *ss.F04.split("/"))
         self.assertTrue(os.path.isfile(os.path.join(f04, "A현장_검토보고서.pdf")))
         self.assertTrue(os.path.isfile(os.path.join(self.archive, *ss.F05.split("/"), "A현장_검토리스트.xlsx")))
-        self.assertTrue(os.path.isfile(os.path.join(self.archive, *ss.IMAGE_DIR.split("/"), "A사_현장", "01_뷰.jpg")))
+        self.assertTrue(os.path.isfile(os.path.join(self.archive, *ss.IMAGE_DIR.split("/"), "현장", "01_뷰.jpg")))
         with open(os.path.join(f04, "이름겹침 보고서.pdf"), "rb") as f:
             self.assertEqual(f.read(), b"old-version")
         site = os.path.join(self.inbox, "2026년", "A사_현장")
