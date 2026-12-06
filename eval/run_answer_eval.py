@@ -54,13 +54,18 @@ def matches(name, it):
     return bool(exp or ext)
 
 
-def check(it, answer, docs):
+def listed_files(file_context):
+    """'사내 서버 산출물 파일 목록'에 나온 파일명. 답변이 이 파일을 근거로 들어도 지어낸 출처가 아니다."""
+    return [m.group(1).strip() for m in re.finditer(r"파일명:\s*([^|\n]+?)\s*\|", file_context or "")]
+
+
+def check(it, answer, docs, files=()):
     cites = []
     for m in CITE_RE.finditer(answer):
         c = m.group(1).strip()
         if c not in cites:
             cites.append(c)
-    retrieved = {norm(d) for d in docs}
+    retrieved = {norm(d) for d in list(docs) + list(files)}
     fabricated = [c for c in cites if norm(c) not in retrieved]
     rank = next((i + 1 for i, d in enumerate(docs) if matches(d, it)), None)
     return {
@@ -69,7 +74,7 @@ def check(it, answer, docs):
         "fabricated": fabricated,
         "expect_rank": rank,
         "expect_cited": any(matches(c, it) for c in cites),
-        "says_missing": bool(re.search(r"사내\s*자료에서\s*확인되지\s*않", answer)),
+        "says_missing": bool(re.search(r"(사내|자체)[^\n]{0,20}확인되지\s*않", answer)),
         "chars": len(answer),
     }
 
@@ -112,7 +117,7 @@ def main():
         row = {"no": n, "q": it["q"], "type": it.get("type", ""), "expect": it.get("expect"),
                "expect_ext": it.get("expect_ext"),
                "sec": round(dt, 1), "error": err, "retrieved": docs}
-        row.update(check(it, answer, docs) if answer else {})
+        row.update(check(it, answer, docs, listed_files(fctx)) if answer else {})
         row["answer"] = answer
         row["context"] = ctx
         row["file_context"] = fctx[:3000]
@@ -137,6 +142,7 @@ def main():
         "expect_cited_of": len(pos),
         "negative_says_missing": "{0}/{1}".format(
             sum(r["says_missing"] for r in ok if r["type"] == "없음"), sum(r["type"] == "없음" for r in ok)),
+        "view_template_says_missing": [r["says_missing"] for r in ok if "뷰 템플릿" in r["q"]],
         "avg_sec": round(sum(r["sec"] for r in ok) / max(1, len(ok)), 1),
     }
     print(json.dumps(summary, ensure_ascii=False))
