@@ -14,19 +14,35 @@ $script = Join-Path $repo "data_pipeline\monthly_refresh.py"
 $python = (Get-Command python.exe).Source
 $pythonw = Join-Path (Split-Path -Parent $python) "pythonw.exe"
 if (-not (Test-Path $pythonw)) { $pythonw = $python }
-$taskName = "BIM_AI\MonthlyRefresh"
 
-$tr = '"' + $pythonw + '" "' + $script + '"'
-schtasks /Create /F /TN $taskName /SC MONTHLY /D $Day /ST $Time /TR $tr /IT | Out-Host
-if ($LASTEXITCODE -ne 0) { throw "schtasks failed" }
+# Task Scheduler COM API (schtasks.exe /TR breaks on paths with spaces under PowerShell 5.1 quoting)
+$svc = New-Object -ComObject Schedule.Service
+$svc.Connect()
+$root = $svc.GetFolder("\")
+try { $folder = $svc.GetFolder("\BIM_AI") } catch { $folder = $root.CreateFolder("BIM_AI") }
 
-$task = Get-ScheduledTask -TaskPath "\BIM_AI\" -TaskName "MonthlyRefresh"
-$task.Actions[0].WorkingDirectory = $repo
-$task.Settings.StartWhenAvailable = $true
-$task.Settings.ExecutionTimeLimit = "PT3H"
-$task.Settings.DisallowStartIfOnBatteries = $false
-$task.Settings.StopIfGoingOnBatteries = $false
-Set-ScheduledTask -InputObject $task | Out-Null
+$def = $svc.NewTask(0)
+$def.RegistrationInfo.Description = "BIM AI monthly refresh: vector DB rebuild (+NAS backup) and Revit family index"
+$def.Settings.StartWhenAvailable = $true
+$def.Settings.ExecutionTimeLimit = "PT3H"
+$def.Settings.DisallowStartIfOnBatteries = $false
+$def.Settings.StopIfGoingOnBatteries = $false
+$def.Principal.LogonType = 3   # interactive: only while the user is logged on
+
+$now = Get-Date
+$first = Get-Date -Year $now.Year -Month $now.Month -Day $Day -Hour ([int]$Time.Split(":")[0]) -Minute ([int]$Time.Split(":")[1]) -Second 0
+if ($first -le $now) { $first = $first.AddMonths(1) }
+$trigger = $def.Triggers.Create(4)   # monthly
+$trigger.DaysOfMonth = [int][math]::Pow(2, $Day - 1)
+$trigger.MonthsOfYear = 4095         # all 12 months
+$trigger.StartBoundary = $first.ToString("yyyy-MM-ddTHH:mm:ss")
+
+$action = $def.Actions.Create(0)
+$action.Path = $pythonw
+$action.Arguments = '"' + $script + '"'
+$action.WorkingDirectory = $repo
+
+$folder.RegisterTaskDefinition("MonthlyRefresh", $def, 6, $null, $null, 3) | Out-Null
 
 Get-ScheduledTask -TaskPath "\BIM_AI\" -TaskName "MonthlyRefresh" | Get-ScheduledTaskInfo |
-    Select-Object TaskName, NextRunTime, LastRunTime | Format-List
+    Select-Object TaskName, NextRunTime | Format-List
