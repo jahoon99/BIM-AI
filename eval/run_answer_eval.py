@@ -25,7 +25,7 @@ REPO = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 sys.path.insert(0, REPO)
 os.chdir(REPO)
 
-DOC_EXT = r"pdf|xlsx|xlsm|xls|pptx|ppt|docx|doc|hwp|hwpx|rfa|rvt|txt|md|csv|dwg|nwd|ifc"
+DOC_EXT = r"pdf|xlsx|xlsm|xls|pptx|ppt|docx|doc|hwp|hwpx|rfa|rvt|rte|txt|md|csv|dwg|nwd|ifc"
 SECTION_RE = [re.compile(r"■\s*{0}\s*\.".format(n)) for n in range(1, 5)]
 
 
@@ -33,7 +33,9 @@ def ranked_docs(context):
     docs = []
     for line in context.splitlines():
         if "| 문서: " in line:
-            name = line.split("| 문서: ", 1)[1].split(" (", 1)[0].strip()
+            # 머리글: "문서: 파일명 (위치) | 분류: ..." - 파일명 안의 "(2026)" 같은 괄호에서 자르지 않게 마지막 " (" 앞까지
+            rest = line.split("| 문서: ", 1)[1].split(" | 분류:", 1)[0]
+            name = rest.rsplit(" (", 1)[0].strip() if rest.endswith(")") else rest.strip()
             if name not in docs:
                 docs.append(name)
     return docs

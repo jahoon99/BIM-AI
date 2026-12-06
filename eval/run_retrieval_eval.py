@@ -22,7 +22,9 @@ def ranked_docs(context):
     docs = []
     for line in context.splitlines():
         if "| 문서: " in line:
-            name = line.split("| 문서: ", 1)[1].split(" (", 1)[0].strip()
+            # 머리글: "문서: 파일명 (위치) | 분류: ..." - 파일명 안의 "(2026)" 같은 괄호에서 자르지 않게 마지막 " (" 앞까지
+            rest = line.split("| 문서: ", 1)[1].split(" | 분류:", 1)[0]
+            name = rest.rsplit(" (", 1)[0].strip() if rest.endswith(")") else rest.strip()
             if name not in docs:
                 docs.append(name)
     return docs
