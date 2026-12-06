@@ -597,16 +597,17 @@ def _async_log_worker(row_10cols, full_ai_answer):
 
 
 FEEDBACK_SHEET_TITLE = "답변_피드백"
-FEEDBACK_HEADERS = ["일시", "평가", "요청자", "채널", "질문", "AI 한줄 결론"]
+FEEDBACK_HEADERS = ["일시", "평가", "요청자", "채널", "질문", "AI 한줄 결론", "참조 문서", "답변ID"]
 FEEDBACK_CSV_PATH = os.path.join(BASE_DIR, "logs", "answer_feedback.csv")
 
 
-def log_answer_feedback(rating, question, conclusion, requester="", channel=""):
+def log_answer_feedback(rating, question, conclusion, requester="", channel="", sources=None, answer_id=""):
     """슬랙 👍/👎 피드백을 구글 시트 '답변_피드백' 탭과 PC의 logs\\answer_feedback.csv에 남긴다."""
     row = [
         datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "👍 도움 됨" if rating == "good" else "👎 부족함",
         requester, channel, question, conclusion,
+        ", ".join(sources or []), answer_id or "",
     ]
     with _LOG_LOCK:
         try:
@@ -628,6 +629,11 @@ def log_answer_feedback(rating, question, conclusion, requester="", channel=""):
                 except Exception:
                     ws_fb = sh_obj.add_worksheet(title=FEEDBACK_SHEET_TITLE, rows="1000", cols=str(len(FEEDBACK_HEADERS)))
                     ws_fb.append_row(FEEDBACK_HEADERS, value_input_option="RAW")
+                # 예전(6열) 머리글이면 새 열 이름을 채운다
+                if len(ws_fb.row_values(1)) < len(FEEDBACK_HEADERS):
+                    if ws_fb.col_count < len(FEEDBACK_HEADERS):
+                        ws_fb.add_cols(len(FEEDBACK_HEADERS) - ws_fb.col_count)
+                    ws_fb.update(range_name="A1", values=[FEEDBACK_HEADERS], value_input_option="RAW")
                 ws_fb.append_row(row, value_input_option="RAW")
         except Exception as e:
             print("[피드백 시트 기록 오류]:", e)
