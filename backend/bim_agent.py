@@ -993,8 +993,10 @@ def get_ai_response(
     task_type="AI 자동 통합 검색",
     applied_filter="전체 분류",
     raw_user_query=None,
-    on_partial=None
+    on_partial=None,
+    log_history=True
 ):
+    """log_history=False: 답변 평가(eval/)처럼 구글 시트·엑셀 기록을 남기지 않을 때."""
     history_text = "이전 대화 없음"
     if chat_history:
         recent_msgs = chat_history[-6:]
@@ -1044,16 +1046,17 @@ def get_ai_response(
     ref_names = [t[0] for t in ref_tuples]
     target_manuals_str = ", ".join(target_manuals) if target_manuals else "전체 자동 분석"
 
-    log_qa_history_to_sheet_and_excel(
-        user_query=raw_user_query if raw_user_query else user_query,
-        ai_answer=final_answer,
-        ref_file_names=ref_names,
-        channel=channel,
-        requester=requester,
-        task_type=task_type,
-        applied_filter=applied_filter,
-        target_manuals_str=target_manuals_str
-    )
+    if log_history:
+        log_qa_history_to_sheet_and_excel(
+            user_query=raw_user_query if raw_user_query else user_query,
+            ai_answer=final_answer,
+            ref_file_names=ref_names,
+            channel=channel,
+            requester=requester,
+            task_type=task_type,
+            applied_filter=applied_filter,
+            target_manuals_str=target_manuals_str
+        )
 
     if return_context:
         return final_answer, manual_context, file_context
