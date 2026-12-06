@@ -1166,7 +1166,7 @@ def scan_local_archive_to_index(storage_root):
     all_quantities = []
     excluded_report = []
 
-    excluded_dirs = {"00_시스템인덱스", "01_프로젝트_산출물", "chroma_db", "showcase_slides", "doc_markdown", ".git", "__pycache__"}
+    excluded_dirs = {"00_시스템인덱스", "01_프로젝트_산출물", "00_storage", "chroma_db", "showcase_slides", "doc_markdown", ".git", "__pycache__"}
 
     for root, dirs, files in os.walk(scan_root):
         dirs[:] = [d for d in dirs if d not in excluded_dirs and not d.startswith(".")]
@@ -1420,7 +1420,7 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
     reused_cnt = 0
     analyzed_cnt = 0
 
-    excluded_dirs = {"00_시스템인덱스", "01_프로젝트_산출물", "chroma_db", "showcase_slides", "doc_markdown", ".git", "__pycache__"}
+    excluded_dirs = {"00_시스템인덱스", "01_프로젝트_산출물", "00_storage", "chroma_db", "showcase_slides", "doc_markdown", ".git", "__pycache__"}
 
     for root, dirs, files in os.walk(scan_target_root):
         dirs[:] = [d for d in dirs if d not in excluded_dirs and not d.startswith(".")]

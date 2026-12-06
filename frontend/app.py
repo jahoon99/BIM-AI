@@ -47,6 +47,7 @@ from data_pipeline.hybrid_server_sync import (
     load_showcase_slides,
     load_showcase_quantities,
 )
+from data_pipeline import storage_sorter
 from data_pipeline.evidence_consistency import (
     UNSPECIFIED_LABEL,
     ArchiveSessionController,
@@ -376,6 +377,67 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+@st.dialog("00_storage 분류안 검토", width="large")
+def storage_sort_dialog():
+    import pandas as pd
+
+    rows = st.session_state.get("storage_plan_rows") or []
+    plan_path = st.session_state.get("storage_plan_path", "")
+    if not rows:
+        st.info("00_storage 에 정리할 파일이 없습니다.")
+        return
+    counts, new_dirs = storage_sorter.summarize(rows)
+    st.caption("아직 아무 파일도 옮기지 않았습니다. 분류안 파일: {0}".format(plan_path))
+    st.markdown(" · ".join("{0} {1}건".format(k.replace("Manual_Folder/", ""), v) for k, v in sorted(counts.items())))
+    if new_dirs:
+        st.warning("새로 만들 폴더: " + ", ".join(new_dirs) + " (해당 행을 체크하면 승인으로 보고 만듭니다)")
+    review_cnt = sum(1 for r in rows if r["판단"] == storage_sorter.ACTION_REVIEW)
+    if review_cnt:
+        st.warning("확인필요 {0}건은 체크가 꺼져 있습니다. 대상폴더를 고치고 체크하면 함께 옮깁니다.".format(review_cnt))
+
+    df = pd.DataFrame([{
+        "실행": r["실행"].upper() == "Y",
+        "판단": r["판단"],
+        "원본": r["원본"],
+        "대상폴더": r["대상폴더"] if r["판단"] != storage_sorter.ACTION_DUP else "",
+        "동일본": r["동일본"],
+        "근거": r["근거"],
+        "MB": r["크기MB"],
+    } for r in rows])
+    edited = st.data_editor(
+        df,
+        hide_index=True,
+        use_container_width=True,
+        height=420,
+        disabled=["판단", "원본", "동일본", "근거", "MB"],
+        column_config={"실행": st.column_config.CheckboxColumn("실행", width="small")},
+        key="storage_plan_editor",
+    )
+    approved = int(edited["실행"].sum())
+    if st.button("승인: 체크한 {0}건 이동·중복 삭제 후 BF 파일 분석 & 동기화".format(approved),
+                 type="primary", use_container_width=True, disabled=approved == 0):
+        for r, (_, e) in zip(rows, edited.iterrows()):
+            r["실행"] = "Y" if bool(e["실행"]) else "N"
+            if r["판단"] != storage_sorter.ACTION_DUP:
+                r["대상폴더"] = str(e["대상폴더"] or "").strip()
+                r["새폴더"] = r["대상폴더"] if r["대상폴더"] and not os.path.isdir(
+                    os.path.join(SERVER_STORAGE_PATH, storage_sorter.ARCHIVE_DIR_NAME, *r["대상폴더"].split("/"))) else ""
+        if plan_path:
+            storage_sorter.save_plan_xlsx(rows, plan_path)
+        with st.spinner("파일 이동 중..."):
+            res = storage_sorter.apply_plan(rows, SERVER_STORAGE_PATH)
+        st.success("이동 {0}건 / 중복 삭제 {1}건 / 건너뜀 {2}건. 기록: {3}".format(
+            res["moved"], res["deleted"], len(res["skipped"]), res["log_path"]))
+        for num, src, why in res["skipped"]:
+            st.caption("건너뜀 #{0} {1}: {2}".format(num, src, why))
+        if res["moved"] or res["deleted"]:
+            with st.spinner("BF 파일 분석 & 동기화 중..."):
+                items, slides, _ = scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True)
+                get_cached_sheet_records(force_refresh=True)
+            st.success("동기화 완료: 산출물 {0}건 / 장표 {1}장".format(len(items), len(slides)))
+        st.session_state.pop("storage_plan_rows", None)
+
+
 with st.sidebar:
     st.markdown("#### 사내 서버 동기화 제어")
     st.caption("연결 경로:\n{0}".format(SERVER_STORAGE_PATH))
@@ -385,6 +447,17 @@ with st.sidebar:
             items, slides, _ = scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True)
             get_cached_sheet_records(force_refresh=True)
         st.success("동기화 완료: 산출물 {0}건 / 장표 {1}장".format(len(items), len(slides)))
+
+    if st.button("00_storage 정리 (분류안 → 승인 → 이동·동기화)", use_container_width=True):
+        try:
+            with st.spinner("00_storage 분석 중 (파일은 옮기지 않습니다)..."):
+                plan_rows = storage_sorter.build_plan(SERVER_STORAGE_PATH)
+                plan_xlsx, _ = storage_sorter.write_plan(plan_rows, SERVER_STORAGE_PATH) if plan_rows else ("", "")
+            st.session_state["storage_plan_rows"] = plan_rows
+            st.session_state["storage_plan_path"] = plan_xlsx
+            storage_sort_dialog()
+        except Exception as e:
+            st.error("00_storage 분류안을 만들지 못했습니다: {0}".format(e))
 
     if st.button("사내 서버 폴더 열기", use_container_width=True):
         try:
