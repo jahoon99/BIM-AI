@@ -1563,6 +1563,21 @@ def scan_hybrid_server_and_update(sync_sheets=True, ingest_new_docs=True):
 
     _save_manifest_cache(new_manifest)
 
+    # 챗봇 패밀리 찾기용 목록(00_시스템인덱스/revit_family_index.json). 바뀐 .rfa만 다시 읽는다.
+    try:
+        try:
+            from data_pipeline import family_index
+        except ImportError:
+            import family_index
+        fam_root = family_index.default_family_root(ARCHIVE_ROOT_DIR)
+        if os.path.isdir(fam_root):
+            n_fam, n_new, fam_failed = family_index.build_family_index(
+                fam_root, os.path.join(SYSTEM_INDEX_DIR, family_index.FAMILY_INDEX_FILENAME),
+                parse_fn=parse_rfa_family, server_root=SERVER_STORAGE_PATH, verbose=False)
+            print("[패밀리 목록] {0}개 (새로 읽음 {1}개, 실패 {2}개)".format(n_fam, n_new, len(fam_failed)))
+    except Exception as e:
+        print("[패밀리 목록 갱신 생략]:", str(e)[:200])
+
     print("[증분 분석 요약] 기존 캐시 재사용(초고속 통과): {0}건 / 신규·변경 정밀 분석: {1}건 / 수량행: {2}건".format(
         reused_cnt, analyzed_cnt, len(all_quantities)
     ))

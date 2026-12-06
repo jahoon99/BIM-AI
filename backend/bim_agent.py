@@ -104,6 +104,9 @@ else:
     MANIFEST_CACHE_PATH = os.path.join(FALLBACK_TEMP_ROOT, "sync_manifest_cache.json")
     EXCEL_LEDGER_PATH = os.path.join(FALLBACK_TEMP_ROOT, "BF_파일및벡터DB_관리대장.xlsx")
 
+# 레빗 패밀리 목록(data_pipeline/family_index.py가 만듦). .env FAMILY_INDEX_PATH로 바꿀 수 있다.
+FAMILY_INDEX_PATH = _clean_env("FAMILY_INDEX_PATH") or os.path.join(SYSTEM_INDEX_DIR, "revit_family_index.json")
+
 BRIDGE_DIR = os.path.join(BASE_DIR, "bridge")
 os.makedirs(BRIDGE_DIR, exist_ok=True)
 LIVE_SCRIPT_PATH = os.path.join(BRIDGE_DIR, "live_setup.py")
@@ -249,6 +252,7 @@ def init_safe_chroma_client():
 chroma_client, collection, CHROMA_PATH = init_safe_chroma_client()
 
 from backend.hybrid_search import HybridSearcher  # noqa: E402
+from backend import family_finder  # noqa: E402
 _HYBRID = HybridSearcher(lambda: get_collection(), lambda q: embeddings.embed_query(q))
 
 gc = None
@@ -951,6 +955,17 @@ def search_manuals(query, top_k=8, target_manuals=None, target_category=None):
 
 
 def search_bim_files(query):
+    # 패밀리를 찾는 질문이면 레빗 패밀리 목록(data_pipeline/family_index.py)에서 버전·공종·카테고리로 거른 결과를 먼저 붙인다
+    family_text = ""
+    try:
+        family_text = family_finder.family_search_context(query, FAMILY_INDEX_PATH)
+    except Exception as e:
+        print("[패밀리 목록 검색 생략]:", str(e)[:200])
+    other = _search_output_files(query)
+    return "{0}\n\n{1}".format(family_text, other) if family_text else other
+
+
+def _search_output_files(query):
     all_records = get_cached_sheet_records()
     if not all_records:
         return "사내 서버 카탈로그에 등록된 산출물 파일이 없습니다."
