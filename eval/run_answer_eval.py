@@ -62,7 +62,8 @@ def find_citations(answer):
     out = []
     for m in re.finditer(r"\[((?:[^\[\]\n]|\[[^\[\]\n]*\])+)\]", answer or ""):
         for f in FILE_RE.finditer(m.group(1)):
-            out.append(f.group(0).strip())
+            name = re.sub(r"^.*문서:\s*", "", f.group(0)).strip()
+            out.append(name)
     return out
 
 
@@ -77,7 +78,8 @@ def check(it, answer, docs, files=()):
         if c not in cites:
             cites.append(c)
     retrieved = {norm(d) for d in list(docs) + list(files)}
-    fabricated = [c for c in cites if norm(c) not in retrieved]
+    # '[폴더명] 파일명'처럼 앞에 붙은 말은 허용: 실제 문서명으로 끝나면 지어낸 출처가 아니다
+    fabricated = [c for c in cites if not any(norm(c).endswith(r) for r in retrieved)]
     rank = next((i + 1 for i, d in enumerate(docs) if matches(d, it)), None)
     return {
         "sections": sum(bool(r.search(answer)) for r in SECTION_RE),
@@ -85,7 +87,7 @@ def check(it, answer, docs, files=()):
         "fabricated": fabricated,
         "expect_rank": rank,
         "expect_cited": any(matches(c, it) for c in cites),
-        "says_missing": bool(re.search(r"(사내|자체)[^\n]{0,20}확인되지\s*않", answer)),
+        "says_missing": bool(re.search(r"(사내|자체)[^\n]{0,20}확인되지\s*않|전용\s*자료[는가]?\s*없", answer)),
         "chars": len(answer),
     }
 
