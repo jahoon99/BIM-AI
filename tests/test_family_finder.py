@@ -52,6 +52,25 @@ class TestFamilyFinder(unittest.TestCase):
     def test_korean_category_matches_english_category(self):
         self.assertEqual(names("배관 패밀리 있어?"), ["엘보_용접"])
 
+    def test_korean_revit_labels_from_real_index(self):
+        # 실제 서버 목록(한글판 레빗)에 나오는 카테고리 이름
+        fams = [
+            fam("세면기", "ver_2024", "MEP", "위생기구"),
+            fam("게이트밸브", "ver_2024", "MEP", "배관 밸브류"),
+            fam("티_용접", "ver_2024", "MEP", "배관 부속류"),
+            fam("매입등", "ver_2024", "MEP", "조명 설비"),
+            fam("분전반_A", "ver_2024", "MEP", "전기 시설물"),
+            fam("주차블럭", "ver_2024", "부대토목", "주차장"),
+            fam("가설울타리", "ver_2024", "가설", "특수 시설물"),
+        ]
+        self.assertEqual(names("위생기구 패밀리", fams), ["세면기"])
+        self.assertEqual(names("밸브 패밀리", fams), ["게이트밸브"])
+        self.assertEqual(sorted(names("배관 패밀리", fams)), ["게이트밸브", "티_용접"])
+        self.assertEqual(names("조명 패밀리", fams), ["매입등"])
+        self.assertEqual(names("분전반 패밀리", fams), ["분전반_A"])
+        self.assertEqual(names("주차 패밀리", fams), ["주차블럭"])
+        self.assertEqual(names("특수시설물 패밀리", fams), ["가설울타리"])
+
     def test_name_search_with_particles(self):
         self.assertEqual(names("T-Bar 패밀리는 어디에 있어?")[0], "T-Bar 천장틀")
         self.assertEqual(names("RC기둥 패밀리를 찾아줘")[0], "구조_RC기둥")
