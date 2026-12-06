@@ -205,7 +205,8 @@ class HybridSearcher:
             for i in list(fused):
                 if (idx.metas[i] or {}).get("file_ext") == "rfa":
                     fused[i] *= FAMILY_PENALTY
-        if FORM_QUERY_RE.search(query):
+        form_query = bool(FORM_QUERY_RE.search(query))
+        if form_query:
             for i in list(fused):
                 if _ext(idx.metas[i]) in SHEET_EXTS:
                     fused[i] *= FORM_BOOST
@@ -221,7 +222,8 @@ class HybridSearcher:
         for i, sc in ordered:
             meta = idx.metas[i] or {}
             fname = meta.get("file_name", "")
-            if per_doc[fname] >= PER_DOC_LIMIT:
+            # 양식을 찾는 질문은 여러 파일을 보여주는 게 낫다: 파일당 1조각
+            if per_doc[fname] >= (1 if form_query else PER_DOC_LIMIT):
                 continue
             per_doc[fname] += 1
             out.append((idx.docs[i], meta, float(sc)))

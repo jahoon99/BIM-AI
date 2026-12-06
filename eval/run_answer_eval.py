@@ -26,7 +26,6 @@ sys.path.insert(0, REPO)
 os.chdir(REPO)
 
 DOC_EXT = r"pdf|xlsx|xlsm|xls|pptx|ppt|docx|doc|hwp|hwpx|rfa|rvt|txt|md|csv|dwg|nwd|ifc"
-CITE_RE = re.compile(r"\[([^\[\]\n]{2,200}?\.(?:" + DOC_EXT + r"))(?:[ ,][^\[\]\n]{0,60})?\]", re.IGNORECASE)
 SECTION_RE = [re.compile(r"■\s*{0}\s*\.".format(n)) for n in range(1, 5)]
 
 
@@ -54,6 +53,19 @@ def matches(name, it):
     return bool(exp or ext)
 
 
+FILE_RE = re.compile(r"(?:\[[^\[\]\n]{1,40}\]\s*)?[^\[\]\n,/]{1,200}?\.(?:" + DOC_EXT + r")\b", re.IGNORECASE)
+
+
+def find_citations(answer):
+    """[문서명 위치] 근거 표시에서 파일명을 뽑는다.
+    파일명에 대괄호가 든 경우([BIM FACTORY] ...)와 한 괄호에 여러 파일을 쉼표·/로 넣은 경우도 처리한다."""
+    out = []
+    for m in re.finditer(r"\[((?:[^\[\]\n]|\[[^\[\]\n]*\])+)\]", answer or ""):
+        for f in FILE_RE.finditer(m.group(1)):
+            out.append(f.group(0).strip())
+    return out
+
+
 def listed_files(file_context):
     """'사내 서버 산출물 파일 목록'에 나온 파일명. 답변이 이 파일을 근거로 들어도 지어낸 출처가 아니다."""
     return [m.group(1).strip() for m in re.finditer(r"파일명:\s*([^|\n]+?)\s*\|", file_context or "")]
@@ -61,8 +73,7 @@ def listed_files(file_context):
 
 def check(it, answer, docs, files=()):
     cites = []
-    for m in CITE_RE.finditer(answer):
-        c = m.group(1).strip()
+    for c in find_citations(answer):
         if c not in cites:
             cites.append(c)
     retrieved = {norm(d) for d in list(docs) + list(files)}

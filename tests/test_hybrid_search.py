@@ -39,7 +39,9 @@ class TestHybridSearch(unittest.TestCase):
 
     def test_form_query_prefers_spreadsheets(self):
         self.assertEqual(self.names("수량산출서")[0], "LH공동주택BIM실무요령.pdf")
-        self.assertEqual(self.names("수량산출서 양식 있어?")[0], "무교다동 골조 수량산출서.xlsx")
+        got = self.names("수량산출서 양식 있어?")
+        self.assertEqual(got[0], "무교다동 골조 수량산출서.xlsx")
+        self.assertEqual(len(got), len(set(got)))
 
     def test_target_files_restricts_results(self):
         got = self.names("수량", target_files=["키움사옥 검토보고.pdf"])
