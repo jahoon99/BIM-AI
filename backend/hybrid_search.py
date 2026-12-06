@@ -24,6 +24,10 @@ PER_DOC_LIMIT = 3
 INDEX_TTL_SECONDS = 600
 FAMILY_PENALTY = 0.5
 FAMILY_QUERY_RE = re.compile(r"패밀리|family|rfa|라이브러리|레빗\s*객체", re.IGNORECASE)
+# "수량산출서 양식 있어?"처럼 엑셀 양식·서식을 찾는 질문은 엑셀 파일을 지침 문장보다 앞에 둔다
+FORM_QUERY_RE = re.compile(r"양식|서식|엑셀|excel|xlsx|스프레드\s*시트", re.IGNORECASE)
+FORM_BOOST = 2.0  # 1.5로는 PC 평가에서 엑셀이 4위에 머물렀다(2026-12-06)
+SHEET_EXTS = ("xlsx", "xlsm", "xls", "csv")
 
 _TOKEN_RE = re.compile(r"[가-힣]+|[a-z0-9]+(?:[.\-][a-z0-9]+)*")
 
@@ -41,6 +45,15 @@ def tokenize(text):
         elif len(w) >= 2 or w.isdigit():
             toks.append(w)
     return toks
+
+
+def _ext(meta):
+    meta = meta or {}
+    ext = str(meta.get("file_ext") or "").lower().lstrip(".")
+    if not ext:
+        name = str(meta.get("file_name", ""))
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    return ext
 
 
 def _file_label(meta):
@@ -192,6 +205,11 @@ class HybridSearcher:
             for i in list(fused):
                 if (idx.metas[i] or {}).get("file_ext") == "rfa":
                     fused[i] *= FAMILY_PENALTY
+        form_query = bool(FORM_QUERY_RE.search(query))
+        if form_query:
+            for i in list(fused):
+                if _ext(idx.metas[i]) in SHEET_EXTS:
+                    fused[i] *= FORM_BOOST
         ranked = sorted(fused.items(), key=lambda x: x[1], reverse=True)
         head = ranked[:RERANK_CANDIDATES]
         texts = ["{0}\n{1}".format(idx.metas[i].get("file_name", ""), (idx.docs[i] or "")[:RERANK_MAX_CHARS]) for i, _ in head]
@@ -204,7 +222,8 @@ class HybridSearcher:
         for i, sc in ordered:
             meta = idx.metas[i] or {}
             fname = meta.get("file_name", "")
-            if per_doc[fname] >= PER_DOC_LIMIT:
+            # 양식을 찾는 질문은 여러 파일을 보여주는 게 낫다: 파일당 1조각
+            if per_doc[fname] >= (1 if form_query else PER_DOC_LIMIT):
                 continue
             per_doc[fname] += 1
             out.append((idx.docs[i], meta, float(sc)))

@@ -993,8 +993,10 @@ def get_ai_response(
     task_type="AI 자동 통합 검색",
     applied_filter="전체 분류",
     raw_user_query=None,
-    on_partial=None
+    on_partial=None,
+    log_history=True
 ):
+    """log_history=False: 답변 평가(eval/)처럼 구글 시트·엑셀 기록을 남기지 않을 때."""
     history_text = "이전 대화 없음"
     if chat_history:
         recent_msgs = chat_history[-6:]
@@ -1023,11 +1025,18 @@ def get_ai_response(
         "1. 발주처 지침서(조달청, LH 등)의 기준과 당사(비아이엠팩토리)가 실제 수행한 사내 프로젝트 산출물(검토보고서, 수량산출서 등)을 명확히 구분하여 설명하세요.\n"
         "2. 어려운 전문 용어(예: 공유 매개변수, LOD, NWC, 일위대가, BOQ, 간섭체크 등)가 등장하면 신입사원 눈높이에 맞춰 괄호 안에 쉬운 부연 설명을 덧붙이세요.\n"
         "3. 여러 항목이나 프로젝트 사례를 비교할 때는 마크다운 표(| 항목 | 내용 |)를 적극 활용하세요.\n"
-        "4. [근거 표시] 사내 문서에서 가져온 기준·수치·사례 문장 끝에는 근거를 [문서명 위치] 형식으로 붙이세요. "
-        "문서명과 위치는 각 조각 머리글의 '문서: 파일명 (위치)'를 그대로 쓰세요. 예: [LH공동주택BIM실무요령_240318.pdf p.32]\n"
-        "5. [자료에 없는 내용] 제공된 사내 문서에서 확인되지 않는 내용은 지어내지 말고 '사내 자료에서 확인되지 않음'이라고 분명히 쓰세요. "
-        "일반적인 BIM 지식으로 보충할 때는 문장 끝에 '(일반 지식, 사내 자료 아님)'이라고 표시하세요. 파일명·수치·페이지는 절대 만들어 내지 마세요.\n"
-        "6. 반드시 아래의 4개 섹션 제목(■ 1 ~ ■ 4)을 사용하여 답변을 구조화하세요:\n\n"
+        "4. [근거 표시] 사내 문서에서 가져온 기준·수치·사례 문장 끝에는 근거를 [파일명 위치] 형식으로 붙이세요. "
+        "파일명과 위치는 각 조각 머리글의 '문서: 파일명 (위치)'를 그대로 쓰고, '조각 #', '문서:', 폴더명 같은 머리글 문구는 넣지 마세요. 예: [LH공동주택BIM실무요령_240318.pdf p.32], 엑셀은 페이지 대신 머리글의 시트·행을 그대로: [무교다동_00_건물_골조 수량산출서_Rev01.xlsx 시트:총괄 (행 1~16)]. "
+        "근거는 그 내용이 실제로 적힌 조각의 위치만 붙이고, 자료에 없는 일반적인 절차·권고에는 근거를 붙이지 마세요.\n"
+        "5. [자료에 없는 내용] 제공된 자료에 없는 내용은 지어내지 말고 '사내 자료에서 확인되지 않음'이라고 쓰세요(이 문장에는 근거를 붙이지 않음). "
+        "일반적인 BIM 지식으로 보충할 때는 문장 끝에 '(일반 지식, 사내 자료 아님)'이라고 표시하세요. 파일명·수치·페이지는 절대 만들어 내지 마세요. "
+        "단, 아카이브에 보관된 발주처 지침서(LH, 조달청 등)와 툴 가이드도 사내 보관 자료이므로, 그 조각이 질문에 답하면 '확인되지 않음'이나 '일반 지식'을 붙이지 말고 근거로 쓰세요.\n"
+        "6. [당사 기준과 외부 지침 구분] 파일명에 BF·비아이엠팩토리가 들어가거나 당사 프로젝트 산출물·사내 체크리스트인 자료는 당사 자료입니다. "
+        "질문이 회사·BF 자체의 기준, 표준, 양식, 절차를 묻는데 당사 자료 중 그 주제를 직접 다룬 것이 없으면 '■ 1. 한 줄 핵심 결론'을 "
+        "'사내(BF) 자체 기준 자료에서 확인되지 않음'으로 시작하세요. 관련 일부만 다룬 당사 자료(예: 특정 공종 가이드)가 있으면 '전용 자료는 없고 ○○ 자료에 일부만 있음'처럼 범위를 밝히세요. "
+        "외부 지침이나 프로젝트 산출물을 소개할 때는 각각 '발주처 지침 기준', '○○ 프로젝트 산출물(빈 표준 양식 아님)'처럼 성격을 밝히고 회사 표준처럼 쓰지 마세요.\n"
+        "7. [파일명·수치 정확히] 파일명은 자료의 철자 그대로 복사하세요. 비율·단위·금액은 자료 표기 그대로 옮기고(소수로 적힌 비율을 %로 쓸 때는 100을 곱함), 표의 값이 '오류값'인지 'BIM 작성값'인지 열 제목을 확인해 구분하세요. 같은 수량이 수량산출서 엑셀과 보고서(pdf·pptx)에 다르게 적혀 있으면 엑셀 값을 기준으로 답하고, 보고서 값이 다르다는 점을 한 줄로 알리세요.\n"
+        "8. 반드시 아래의 4개 섹션 제목(■ 1 ~ ■ 4)을 사용하여 답변을 구조화하세요:\n\n"
         "■ 1. 한 줄 핵심 결론\n"
         "■ 2. 상세 기준 및 프로젝트 수행 사례 정리\n"
         "■ 3. 실무 적용 진행 순서 (Step-by-Step)\n"
@@ -1044,16 +1053,17 @@ def get_ai_response(
     ref_names = [t[0] for t in ref_tuples]
     target_manuals_str = ", ".join(target_manuals) if target_manuals else "전체 자동 분석"
 
-    log_qa_history_to_sheet_and_excel(
-        user_query=raw_user_query if raw_user_query else user_query,
-        ai_answer=final_answer,
-        ref_file_names=ref_names,
-        channel=channel,
-        requester=requester,
-        task_type=task_type,
-        applied_filter=applied_filter,
-        target_manuals_str=target_manuals_str
-    )
+    if log_history:
+        log_qa_history_to_sheet_and_excel(
+            user_query=raw_user_query if raw_user_query else user_query,
+            ai_answer=final_answer,
+            ref_file_names=ref_names,
+            channel=channel,
+            requester=requester,
+            task_type=task_type,
+            applied_filter=applied_filter,
+            target_manuals_str=target_manuals_str
+        )
 
     if return_context:
         return final_answer, manual_context, file_context
