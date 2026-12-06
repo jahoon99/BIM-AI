@@ -60,3 +60,5 @@ service_account_key.json
 vector_db/
 # 슬랙 답변 피드백 기록 (PC 로컬)
 logs/
+# 레빗에서 뽑은 .rte 템플릿 정보 등 PC 로컬 캐시
+data_cache/

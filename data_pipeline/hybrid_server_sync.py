@@ -900,6 +900,14 @@ def extract_file_evidence(file_path, rel_folder="", rel_path=""):
         elif ext == ".rfa":
             page_blocks.extend(rfa_family_blocks(file_path, rel_path=rel_key))
 
+        elif ext == ".rte":
+            # 레빗에서 미리 뽑아 둔 템플릿 정보(JSON)가 있을 때만 색인한다 (data_pipeline/rte_template_info.py)
+            try:
+                from data_pipeline import rte_template_info
+            except ImportError:
+                import rte_template_info
+            page_blocks.extend(rte_template_info.rte_blocks(file_path))
+
         elif ext in {".txt", ".csv"}:
             for enc in ("utf-8-sig", "utf-16", "cp949"):
                 try:
