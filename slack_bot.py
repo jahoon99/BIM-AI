@@ -34,6 +34,7 @@ from backend.bim_agent import (
     extract_one_line_conclusion,
     log_answer_feedback
 )
+from backend import answer_log
 from data_pipeline.hybrid_server_sync import (
     TAXONOMY_USAGE,
     TAXONOMY_METHOD,
@@ -157,9 +158,10 @@ def fetch_conversation_history(client, channel_id, thread_ts=None, current_ts=No
     return []
 
 
-def _feedback_blocks(user_query, ai_answer):
-    payload = json.dumps({"q": (user_query or "")[:300], "a": extract_one_line_conclusion(ai_answer)[:300]},
-                         ensure_ascii=False)
+def _feedback_blocks(user_query, ai_answer, answer_id=""):
+    # 답변 전문·참조 문서는 logs/answer_log.jsonl에 답변ID로 남기고, 버튼에는 ID와 짧은 요약만 싣는다
+    payload = json.dumps({"id": answer_id or "", "q": (user_query or "")[:300],
+                          "a": extract_one_line_conclusion(ai_answer)[:300]}, ensure_ascii=False)
     return [
         {"type": "section", "text": {"type": "mrkdwn", "text": "이 답변이 도움이 되었나요? 눌러 주시면 개선에 반영합니다."}},
         {"type": "actions", "block_id": "bf_feedback", "elements": [
@@ -198,7 +200,8 @@ def split_text_for_slack(text, max_len=2600):
     return chunks
 
 
-def post_answer_to_main_channel(client, channel_id, status_ts, user_query, ai_answer, manual_ctx="", thread_ts=None):
+def post_answer_to_main_channel(client, channel_id, status_ts, user_query, ai_answer, manual_ctx="", thread_ts=None,
+                                answer_id=""):
     slack_formatted = convert_md_to_slack_mrkdwn(ai_answer)
     chunks = split_text_for_slack(slack_formatted, max_len=2600)
     total_c = len(chunks)
@@ -254,7 +257,7 @@ def post_answer_to_main_channel(client, channel_id, status_ts, user_query, ai_an
 
     try:
         client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text="이 답변이 도움이 되었나요?",
-                                blocks=_feedback_blocks(user_query, ai_answer))
+                                blocks=_feedback_blocks(user_query, ai_answer, answer_id))
     except Exception as e:
         print("[피드백 버튼 표시 실패]:", str(e)[:200])
 
@@ -301,8 +304,11 @@ def run_async_qa_pipeline(
             on_partial=show_partial,
             chat_history=chat_history
         )
+        answer_id = answer_log.record_answer(raw_user_query or synthesized_query, ans,
+                                             answer_log.context_sources(m_ctx),
+                                             channel=channel_display, requester=requester_display)
         post_answer_to_main_channel(client, channel_id, status_ts, raw_user_query or synthesized_query, ans,
-                                    manual_ctx=m_ctx, thread_ts=thread_ts)
+                                    manual_ctx=m_ctx, thread_ts=thread_ts, answer_id=answer_id)
     except Exception as e:
         if re.search(r"503|UNAVAILABLE|429|RESOURCE_EXHAUSTED|timed out|read operation", str(e), re.IGNORECASE):
             err_txt = "*[안내]* 지금 AI 모델 사용량이 많아 답변을 만들지 못했습니다. 1~2분 뒤 다시 질문해 주세요."
@@ -564,6 +570,18 @@ def handle_direct_message(event, client):
     t.start()
 
 
+def _save_feedback(rating, payload, req_disp, chan_disp):
+    """👍/👎를 시트·CSV(요약)와 logs/feedback_cases.jsonl(답변 전문·참조 문서)에 남긴다."""
+    answer_id = payload.get("id", "")
+    rec = answer_log.find_answer(answer_id) or {}
+    question = rec.get("question") or payload.get("q", "")
+    sources = rec.get("sources") or []
+    answer_log.record_feedback(rating, answer_id, question, rec.get("answer") or payload.get("a", ""), sources,
+                               requester=req_disp, channel=chan_disp)
+    log_answer_feedback(rating, question, payload.get("a", ""), req_disp, chan_disp,
+                        sources=sources, answer_id=answer_id)
+
+
 def _handle_feedback(ack, body, client, rating):
     ack()
     action = (body.get("actions") or [{}])[0]
@@ -576,8 +594,8 @@ def _handle_feedback(ack, body, client, rating):
     req_disp = resolve_slack_user_display(client, user.get("id"), fallback_name=user.get("username") or user.get("name", ""))
     chan_disp = resolve_slack_channel_display(client, channel_id, user_display=req_disp)
     threading.Thread(
-        target=log_answer_feedback,
-        args=(rating, payload.get("q", ""), payload.get("a", ""), req_disp, chan_disp),
+        target=_save_feedback,
+        args=(rating, payload, req_disp, chan_disp),
         daemon=True
     ).start()
     msg = body.get("message") or {}
