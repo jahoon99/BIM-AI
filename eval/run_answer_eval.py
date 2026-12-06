@@ -87,7 +87,7 @@ def check(it, answer, docs, files=()):
         "fabricated": fabricated,
         "expect_rank": rank,
         "expect_cited": any(matches(c, it) for c in cites),
-        "says_missing": bool(re.search(r"(사내|자체)[^\n]{0,20}확인되지\s*않|전용\s*자료[는가]?\s*없", answer)),
+        "says_missing": bool(re.search(r"(사내|자체)[^\n]{0,20}확인되지\s*않|전용\s*자료[는가]?\s*없|별도로\s*(존재하지\s*않|없)", answer)),
         "chars": len(answer),
     }
 
