@@ -35,6 +35,8 @@ from backend.bim_agent import (
     log_answer_feedback
 )
 from backend import answer_log
+from backend import file_delivery
+from backend.bim_agent import _get_fast_file_path_map
 from data_pipeline.hybrid_server_sync import (
     TAXONOMY_USAGE,
     TAXONOMY_METHOD,
@@ -105,8 +107,9 @@ def resolve_slack_channel_display(client, channel_id, user_display=""):
     return formatted
 
 
-_ANSWER_HEADER_RE = re.compile(r"^\*\[BF AI 실무 가이드 답변[^\]]*\]\*\s*\n(?:> \*질문:\*[^\n]*\n)?\s*", re.MULTILINE)
-_SKIP_BOT_PREFIXES = ("*사내 자료를 찾고", "*[사내 서버 참조", "*[상세 리포트", "*[안내]", "*[오류 안내]", "이 답변이 도움이")
+_ANSWER_HEADER_RE = re.compile(r"^\*\[BF AI (?:실무 가이드 )?답변[^\]]*\]\*\s*\n(?:> [^\n]*\n)?\s*", re.MULTILINE)
+_SKIP_BOT_PREFIXES = ("*사내 자료를 찾고", "*[사내 서버 참조", "*[상세 리포트", "*[안내]", "*[오류 안내]", "이 답변이 도움이",
+                      "📎", "*[첨부")
 HISTORY_MAX_MESSAGES = 8
 DM_MEMORY_SECONDS = 30 * 60
 _HISTORY_WARNED = set()
@@ -177,7 +180,67 @@ def convert_md_to_slack_mrkdwn(md_text):
     text = md_text or ""
     text = re.sub(r'^#{1,4}\s*(.+)$', r'*\1*', text, flags=re.MULTILINE)
     text = re.sub(r'\*\*(.+?)\*\*', r'*\1*', text)
+    # 슬랙은 마크다운 글머리표를 그대로 보여 주므로 '• '로 바꾼다
+    text = re.sub(r'^(\s*)[-*]\s+(?=\S)', lambda m: m.group(1) + "• ", text, flags=re.MULTILINE)
     return text.strip()
+
+
+def _env_mb(key, default):
+    try:
+        return float(os.getenv(key, "") or default)
+    except ValueError:
+        return float(default)
+
+
+# 슬랙 파일 한 개 한도는 1GB지만, 봇이 개인 PC에서 NAS 파일을 올리므로 기본은 파일당 100MB, 한 답변 300MB까지만 첨부한다.
+ATTACH_MAX_FILE_MB = _env_mb("SLACK_ATTACH_MAX_MB", 100)
+ATTACH_MAX_TOTAL_MB = _env_mb("SLACK_ATTACH_TOTAL_MB", 300)
+
+
+def attach_requested_files(client, channel_id, thread_ts, names, query, answer, manual_ctx="", file_ctx=""):
+    """AI가 고른 파일을 실제로 슬랙에 올린다. 너무 크면 서버 경로를 안내한다."""
+    wants = file_delivery.wants_files(query)
+    if not wants:
+        return
+    file_map = _get_fast_file_path_map()
+    ctx_paths = file_delivery.paths_in_context(file_ctx, manual_ctx)
+    files = file_delivery.resolve_files(names, ctx_paths, file_map, limit=SLACK_MAX_ATTACH_FILES)
+    if not files:
+        # AI가 첨부 줄을 빠뜨렸으면 답변 본문에 이름이 나온 파일로 대신한다
+        files = find_referenced_server_files(answer, max_files=3)
+    if not files:
+        client.chat_postMessage(channel=channel_id, thread_ts=thread_ts,
+                                text="📎 요청하신 파일을 사내 서버에서 찾지 못해 첨부하지 못했습니다. 파일명이나 프로젝트명을 알려 주시면 다시 찾아볼게요.")
+        return
+
+    upload, too_big = file_delivery.plan_uploads(files, ATTACH_MAX_FILE_MB, ATTACH_MAX_TOTAL_MB)
+    failed = []
+    if upload:
+        try:
+            client.files_upload_v2(
+                channel=channel_id,
+                thread_ts=thread_ts,
+                file_uploads=[{"file": p, "filename": n, "title": n} for n, p, _ in upload],
+                initial_comment="📎 요청하신 파일 {0}개입니다.".format(len(upload)),
+            )
+        except Exception as e:
+            print("[파일 묶음 첨부 실패, 하나씩 다시 시도]:", str(e)[:200])
+            for n, p, mb in upload:
+                try:
+                    client.files_upload_v2(channel=channel_id, thread_ts=thread_ts, file=p, filename=n, title=n)
+                except Exception as e2:
+                    print("[파일 첨부 실패]:", n, str(e2)[:200])
+                    failed.append((n, p, mb))
+    rest = too_big + failed
+    if rest:
+        lines = ["📎 아래 파일은 {0}슬랙에 올리지 못했습니다. 사내 서버에서 열어 주세요.".format(
+            "용량이 커서 " if too_big and not failed else "")]
+        for n, p, mb in rest:
+            lines.append("• {0} ({1:,.0f}MB)\n`{2}`".format(n, mb, p))
+        client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text="\n".join(lines))
+
+
+SLACK_MAX_ATTACH_FILES = int(_env_mb("SLACK_MAX_ATTACH", 4))
 
 
 def split_text_for_slack(text, max_len=2600):
@@ -201,12 +264,12 @@ def split_text_for_slack(text, max_len=2600):
 
 
 def post_answer_to_main_channel(client, channel_id, status_ts, user_query, ai_answer, manual_ctx="", thread_ts=None,
-                                answer_id=""):
+                                answer_id="", file_ctx="", attach_names=None):
     slack_formatted = convert_md_to_slack_mrkdwn(ai_answer)
     chunks = split_text_for_slack(slack_formatted, max_len=2600)
     total_c = len(chunks)
 
-    first_header = "*[BF AI 실무 가이드 답변{0}]*\n> *질문:* {1}\n\n".format(
+    first_header = "*[BF AI 답변{0}]*\n> {1}\n\n".format(
         " (1/{0})".format(total_c) if total_c > 1 else "",
         user_query[:180]
     )
@@ -225,35 +288,18 @@ def post_answer_to_main_channel(client, channel_id, status_ts, user_query, ai_an
         client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=first_body)
 
     for idx in range(1, total_c):
-        part_text = "*[BF AI 실무 가이드 답변 ({0}/{1})]*\n\n{2}".format(idx + 1, total_c, chunks[idx])
+        part_text = "*[BF AI 답변 ({0}/{1})]*\n\n{2}".format(idx + 1, total_c, chunks[idx])
         try:
             client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=part_text)
         except Exception:
             pass
 
+    # 예전처럼 요청한 원본 파일은 실제로 첨부한다(파일을 달라는 질문일 때만, AI가 고른 것만).
     try:
-        md_bytes = ai_answer.encode("utf-8-sig")
-        client.files_upload_v2(
-            channel=channel_id,
-            thread_ts=thread_ts,
-            content=md_bytes,
-            filename="BF_AI_실무가이드_상세전문.md",
-            title="BF_AI_실무가이드_상세전문.md",
-            initial_comment="*[상세 리포트 전문 (.md)]* 표와 전체 설명이 포함된 마크다운 원문 파일입니다."
-        )
-    except Exception:
-        pass
-
-    # 참조 원본은 매번 업로드하지 않고(대용량 pptx 등으로 느려짐) 사내 서버 경로만 안내한다.
-    ref_files = find_referenced_server_files("{0}\n{1}".format(ai_answer, manual_ctx), max_files=3)
-    if ref_files:
-        lines = ["*[사내 서버 참조 원본 파일]*"]
-        for r_fname, r_fpath in ref_files:
-            lines.append("• `{0}`\n  `{1}`".format(r_fname, r_fpath))
-        try:
-            client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text="\n".join(lines))
-        except Exception:
-            pass
+        attach_requested_files(client, channel_id, thread_ts, attach_names or [], user_query, ai_answer,
+                               manual_ctx=manual_ctx, file_ctx=file_ctx)
+    except Exception as e:
+        print("[파일 첨부 단계 실패]:", str(e)[:200])
 
     try:
         client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text="이 답변이 도움이 되었나요?",
@@ -282,17 +328,17 @@ def run_async_qa_pipeline(
         # 답변이 만들어지는 대로 상태 메시지를 갱신해 바로 읽을 수 있게 한다.
         if not status_ts or not partial_text:
             return
-        body = convert_md_to_slack_mrkdwn(partial_text)
+        body = convert_md_to_slack_mrkdwn(file_delivery.split_attachment_line(partial_text)[0])
         if len(body) > 2600:
             body = body[-2600:]
         client.chat_update(
             channel=channel_id,
             ts=status_ts,
-            text="*[BF AI 실무 가이드 답변 작성 중...]*\n> *질문:* {0}\n\n{1}".format(shown_query, body)
+            text="*[BF AI 답변 작성 중...]*\n> {0}\n\n{1}".format(shown_query, body)
         )
 
     try:
-        ans, m_ctx, _ = get_ai_response(
+        raw_ans, m_ctx, f_ctx = get_ai_response(
             synthesized_query,
             return_context=True,
             target_manuals=target_manuals,
@@ -302,13 +348,16 @@ def run_async_qa_pipeline(
             applied_filter=applied_filter,
             raw_user_query=raw_user_query if raw_user_query else synthesized_query,
             on_partial=show_partial,
-            chat_history=chat_history
+            chat_history=chat_history,
+            answer_style="slack"
         )
+        ans, attach_names = file_delivery.split_attachment_line(raw_ans)
         answer_id = answer_log.record_answer(raw_user_query or synthesized_query, ans,
                                              answer_log.context_sources(m_ctx),
                                              channel=channel_display, requester=requester_display)
         post_answer_to_main_channel(client, channel_id, status_ts, raw_user_query or synthesized_query, ans,
-                                    manual_ctx=m_ctx, thread_ts=thread_ts, answer_id=answer_id)
+                                    manual_ctx=m_ctx, thread_ts=thread_ts, answer_id=answer_id,
+                                    file_ctx=f_ctx, attach_names=attach_names)
     except Exception as e:
         if re.search(r"503|UNAVAILABLE|429|RESOURCE_EXHAUSTED|timed out|read operation", str(e), re.IGNORECASE):
             err_txt = "*[안내]* 지금 AI 모델 사용량이 많아 답변을 만들지 못했습니다. 1~2분 뒤 다시 질문해 주세요."
