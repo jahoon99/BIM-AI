@@ -930,6 +930,24 @@ def extract_text_and_slides_from_file(file_path, rel_folder="", rel_path=""):
     return page_blocks, full_body_text, slide_records
 
 
+def tag_project_for_item(item):
+    """문서에 붙일 (현장 이름, 용도). 00_시스템인덱스/project_registry.json의 현장 별칭으로 파일명·폴더명에서 찾는다."""
+    try:
+        try:
+            from data_pipeline import project_registry
+        except ImportError:
+            import project_registry
+        fname = item.get("file_name", "")
+        if os.path.splitext(fname)[1].lower() == ".rfa":
+            return "", ""
+        reg = project_registry.load_registry(SYSTEM_INDEX_DIR)
+        text = " ".join([fname, item.get("rel_path", ""), item.get("project_name", "")])
+        return reg.tag(path=item.get("server_path", ""), text=text,
+                       fallback_use=project_registry.normalize_use(item.get("usage", "")))
+    except Exception:
+        return "", ""
+
+
 def build_chunks_for_item(item, page_blocks, splitter):
     """
     한 파일의 본문 블록을 검색용 조각(chunk)으로 나눈다.
@@ -946,6 +964,7 @@ def build_chunks_for_item(item, page_blocks, splitter):
 
     ids, docs, metas = [], [], []
     total_chars = 0
+    project_tag, use_tag = tag_project_for_item(item)
     for loc_label, blk_text in page_blocks or []:
         for sc in splitter.split_text(blk_text):
             sc_clean = sc.strip()
@@ -965,7 +984,9 @@ def build_chunks_for_item(item, page_blocks, splitter):
                 "setup_topic": "{0}_{1}_{2}".format(
                     item.get("usage", ""), item.get("method_type", ""), item.get("discipline", "")
                 ),
-                "drive_link": fpath
+                "drive_link": fpath,
+                "project": project_tag,
+                "use_type": use_tag,
             })
 
     if not ids:
@@ -993,6 +1014,8 @@ def ingest_and_summarize_chunks(new_catalog_pairs, cached_vdb_rows, active_file_
         for cid, meta in zip(existing_data.get("ids", []), existing_data.get("metadatas", [])):
             if meta:
                 m_fn = meta.get("file_name", "")
+                if str(meta.get("chunk_type", "")).startswith("검토사례"):
+                    continue  # 검토리스트 사례는 아카이브 밖(PROJECT 폴더) 자료라 rebuild_vector_index가 관리한다
                 if m_fn and (m_fn not in active_file_names or m_fn.lower() in EXCLUDED_SYSTEM_FILES or m_fn.lower().endswith(".md")):
                     stale_ids.append(cid)
         if stale_ids:

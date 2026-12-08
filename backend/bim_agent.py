@@ -254,6 +254,7 @@ chroma_client, collection, CHROMA_PATH = init_safe_chroma_client()
 from backend.hybrid_search import HybridSearcher  # noqa: E402
 from backend import family_finder  # noqa: E402
 from backend import file_delivery  # noqa: E402
+from data_pipeline import project_registry  # noqa: E402
 _HYBRID = HybridSearcher(lambda: get_collection(), lambda q: embeddings.embed_query(q))
 
 gc = None
@@ -919,13 +920,27 @@ def lexical_fallback_search(col, query, top_k=8, effective_manuals=None, target_
 def _format_search_results(results):
     lines = []
     for n, (doc, meta, _score) in enumerate(results, 1):
+        site = meta.get("project", "")
+        if meta.get("use_type"):
+            site = "{0}({1})".format(site, meta["use_type"]) if site else meta["use_type"]
+        link = meta.get("drive_link", "")
         lines.append(
-            "--- [조각 #{0} | 문서: {1} ({2}) | 분류: {3} | 태그: {4}] ---\n내용: {5}\n사내서버 경로: {6}".format(
+            "--- [조각 #{0} | 문서: {1} ({2}) | 분류: {3} | 태그: {4}{7}] ---\n내용: {5}\n사내서버 경로: {6}".format(
                 n, meta.get("file_name", "알 수 없는 파일"), meta.get("location", ""),
-                meta.get("doc_category", "미분류"), meta.get("setup_topic", "일반"), doc, meta.get("drive_link", "")
+                meta.get("doc_category", "미분류"), meta.get("setup_topic", "일반"), doc,
+                link if "://" not in link else "-", " | 현장: " + site if site else ""
             )
         )
     return "\n\n".join(lines)
+
+
+def query_project_filters(query):
+    """질문에 나온 현장 이름(00_시스템인덱스/project_registry.json의 별칭)과 용도."""
+    try:
+        return project_registry.load_registry(SYSTEM_INDEX_DIR).query_filters(query)
+    except Exception as e:
+        print("[현장 필터 생략]:", str(e)[:200])
+        return [], []
 
 
 def search_manuals(query, top_k=8, target_manuals=None, target_category=None):
@@ -950,9 +965,11 @@ def search_manuals(query, top_k=8, target_manuals=None, target_category=None):
             elif "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
                 _EMBED_QUOTA_COOLDOWN_UNTIL = time.time() + 65.0
 
+    projects, use_types = query_project_filters(query)
     try:
         results = _HYBRID.search(query, top_k=top_k, target_files=target_manuals,
-                                 query_vector=query_vector, use_dense=query_vector is not None)
+                                 query_vector=query_vector, use_dense=query_vector is not None,
+                                 projects=projects, use_types=use_types)
     except Exception as e:
         print("[하이브리드 검색 실패, 키워드 검색으로 대체]:", str(e)[:200])
         results = []
@@ -1004,7 +1021,7 @@ def _search_output_files(query):
     return "\n".join(result_list)
 
 
-# 근거·정확성 규칙 (상세 답변과 슬랙 답변이 함께 쓴다). 번호는 상세 답변 기준 4~7.
+# 근거·정확성 규칙 (상세 답변과 슬랙 답변이 함께 쓴다). 번호는 상세 답변 기준 4~8.
 _ACCURACY_RULES = (
         "4. [근거 표시] 사내 문서에서 가져온 기준·수치·사례 문장 끝에는 근거를 [파일명 위치] 형식으로 붙이세요. "
         "파일명과 위치는 각 조각 머리글의 '문서: 파일명 (위치)'를 그대로 쓰고, '조각 #', '문서:', 폴더명 같은 머리글 문구는 넣지 마세요. 예: [LH공동주택BIM실무요령_240318.pdf p.32], 엑셀은 페이지 대신 머리글의 시트·행을 그대로: [무교다동_00_건물_골조 수량산출서_Rev01.xlsx 시트:총괄 (행 1~16)]. "
@@ -1016,7 +1033,10 @@ _ACCURACY_RULES = (
         "질문이 회사·BF 자체의 기준, 표준, 양식, 절차를 묻는데 당사 자료 중 그 주제를 직접 다룬 것이 없으면 한 줄 핵심 결론(상세 답변은 '■ 1', 슬랙 답변은 첫 줄)을 "
         "'사내(BF) 자체 기준 자료에서 확인되지 않음'으로 시작하세요. 관련 일부만 다룬 당사 자료(예: 특정 공종 가이드)가 있으면 '전용 자료는 없고 ○○ 자료에 일부만 있음'처럼 범위를 밝히세요. "
         "외부 지침이나 프로젝트 산출물을 소개할 때는 각각 '발주처 지침 기준', '○○ 프로젝트 산출물(빈 표준 양식 아님)'처럼 성격을 밝히고 회사 표준처럼 쓰지 마세요.\n"
-        "7. [파일명·수치 정확히] 파일명은 자료의 철자 그대로 복사하세요. 비율·단위·금액은 자료 표기 그대로 옮기고(소수로 적힌 비율을 %로 쓸 때는 100을 곱함), 표의 값이 '오류값'인지 'BIM 작성값'인지 열 제목을 확인해 구분하세요. 같은 수량이 수량산출서 엑셀과 보고서(pdf·pptx)에 다르게 적혀 있으면 엑셀 값을 기준으로 답하고, 보고서 값이 다르다는 점을 한 줄로 알리세요.\n"
+        "7. [검토사례] '[BIM 검토사례]'로 시작하는 조각은 지난 프로젝트 BIM 검토리스트의 실제 지적사항 1건이고, '[BIM 검토사례 요약]'은 용도·공종별 건수 집계입니다. "
+        "오류·누락·간섭 사례를 물으면 이 조각들로 '어느 현장, 어떤 도면·부재에서 무엇이 문제였고 어떻게 조치했는지'를 짧게 묶어 답하고, 현장명을 밝히세요. "
+        "질문에 현장명이 있으면 그 현장 사례만, 용도(데이터센터·공동주택 등)가 있으면 그 용도 사례를 우선 쓰세요.\n"
+        "8. [파일명·수치 정확히] 파일명은 자료의 철자 그대로 복사하세요. 비율·단위·금액은 자료 표기 그대로 옮기고(소수로 적힌 비율을 %로 쓸 때는 100을 곱함), 표의 값이 '오류값'인지 'BIM 작성값'인지 열 제목을 확인해 구분하세요. 같은 수량이 수량산출서 엑셀과 보고서(pdf·pptx)에 다르게 적혀 있으면 엑셀 값을 기준으로 답하고, 보고서 값이 다르다는 점을 한 줄로 알리세요.\n"
 )
 
 SLACK_MAX_ATTACH = int(_clean_env("SLACK_MAX_ATTACH", "4") or 4)
@@ -1120,7 +1140,7 @@ def get_ai_response(
             "2. 어려운 전문 용어(예: 공유 매개변수, LOD, NWC, 일위대가, BOQ, 간섭체크 등)가 등장하면 신입사원 눈높이에 맞춰 괄호 안에 쉬운 부연 설명을 덧붙이세요.\n"
             "3. 여러 항목이나 프로젝트 사례를 비교할 때는 마크다운 표(| 항목 | 내용 |)를 적극 활용하세요.\n"
             + _ACCURACY_RULES +
-            "8. 반드시 아래의 4개 섹션 제목(■ 1 ~ ■ 4)을 사용하여 답변을 구조화하세요:\n\n"
+            "9. 반드시 아래의 4개 섹션 제목(■ 1 ~ ■ 4)을 사용하여 답변을 구조화하세요:\n\n"
             "■ 1. 한 줄 핵심 결론\n"
             "■ 2. 상세 기준 및 프로젝트 수행 사례 정리\n"
             "■ 3. 실무 적용 진행 순서 (Step-by-Step)\n"

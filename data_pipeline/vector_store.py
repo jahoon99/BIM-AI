@@ -143,7 +143,9 @@ class LocalE5Embeddings:
     def _model(self):
         if self.model_name not in LocalE5Embeddings._models:
             from fastembed import TextEmbedding
-            cache_dir = os.path.join(os.getenv("LOCALAPPDATA") or os.path.expanduser("~"), "BIM_AI", "models")
+            # LOCAL_EMBED_CACHE_DIR: 모델 폴더를 따로 둘 때 (앱 안에서 실행하면 AppData가 가상화되어 모델을 못 여는 경우가 있음)
+            cache_dir = _clean(os.getenv("LOCAL_EMBED_CACHE_DIR", "")) or os.path.join(
+                os.getenv("LOCALAPPDATA") or os.path.expanduser("~"), "BIM_AI", "models")
             os.makedirs(cache_dir, exist_ok=True)
             os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
             LocalE5Embeddings._models[self.model_name] = TextEmbedding(self.model_name, cache_dir=cache_dir)
@@ -204,17 +206,19 @@ def embed_with_quota_wait(embeddings, docs, log=print, sleep=time.sleep):
             raise
 
 
-def _existing_documents(col, ids):
-    found = {}
+def _existing_documents(col, ids, with_metas=False):
+    found, metas = {}, {}
     for i in range(0, len(ids), 500):
         part = ids[i:i + 500]
         try:
-            res = col.get(ids=part, include=["documents"])
+            res = col.get(ids=part, include=["documents", "metadatas"] if with_metas else ["documents"])
         except Exception:
             continue
-        for cid, doc in zip(res.get("ids", []), res.get("documents", [])):
+        for j, (cid, doc) in enumerate(zip(res.get("ids", []), res.get("documents", []))):
             found[cid] = doc
-    return found
+            if with_metas:
+                metas[cid] = (res.get("metadatas") or [None] * (j + 1))[j]
+    return (found, metas) if with_metas else found
 
 
 def upsert_chunks(col, embeddings, ids, docs, metas, log=print, sleep=time.sleep):
@@ -226,9 +230,19 @@ def upsert_chunks(col, embeddings, ids, docs, metas, log=print, sleep=time.sleep
     if col is None or not ids:
         return stats
 
-    existing = _existing_documents(col, ids)
+    existing, existing_metas = _existing_documents(col, ids, with_metas=True)
     todo = [(cid, d, m) for cid, d, m in zip(ids, docs, metas) if existing.get(cid) != d]
     stats["skipped"] = len(ids) - len(todo)
+    # 내용은 같고 꼬리표(프로젝트·용도 등)만 바뀐 조각은 임베딩 없이 꼬리표만 고친다
+    relabel = [(cid, m) for cid, d, m in zip(ids, docs, metas)
+               if existing.get(cid) == d and m is not None and existing_metas.get(cid) != m]
+    for i in range(0, len(relabel), 500):
+        part = relabel[i:i + 500]
+        try:
+            col.update(ids=[c for c, _ in part], metadatas=[m for _, m in part])
+            stats["relabeled"] = stats.get("relabeled", 0) + len(part)
+        except Exception as e:
+            log("[꼬리표 갱신 실패]: {0}".format(str(e)[:200]))
 
     if todo and embeddings is None:
         stats["pending"] = len(todo)

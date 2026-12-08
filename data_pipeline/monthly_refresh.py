@@ -3,9 +3,10 @@
 
 순서:
   1. 슬랙 봇(slack_bot.py)이 켜져 있으면 잠시 끈다. (봇이 열어 둔 로컬 벡터DB를 재구축이 고치는 동안 충돌을 막기 위함)
-  2. 벡터DB 재구축: data_pipeline/rebuild_vector_index.py (이어서 채우기, 끝나면 NAS 00_시스템인덱스에 원본 저장)
-  3. 레빗 패밀리 목록 갱신: data_pipeline/family_index.py
-  4. 1에서 껐던 봇을 다시 켠다. (start_hidden_server.vbs → 서버 동기화 후 봇 시작)
+  2. 현장 목록 갱신(data_pipeline/project_registry.py)과 검토리스트 사례 모으기(data_pipeline/review_list_ingest.py)
+  3. 벡터DB 재구축: data_pipeline/rebuild_vector_index.py (이어서 채우기, 끝나면 NAS 00_시스템인덱스에 원본 저장)
+  4. 레빗 패밀리 목록 갱신: data_pipeline/family_index.py
+  5. 1에서 껐던 봇을 다시 켠다. (start_hidden_server.vbs → 서버 동기화 후 봇 시작)
 
 기록: logs/monthly_refresh_YYYYMMDD_HHMM.log
 
@@ -32,6 +33,8 @@ BOT_LAUNCHER = os.path.join(BASE_DIR, "start_hidden_server.vbs")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 STEPS = [
+    ("현장 목록(project_registry) 갱신", [os.path.join("data_pipeline", "project_registry.py")]),
+    ("검토리스트 사례 모으기", [os.path.join("data_pipeline", "review_list_ingest.py")]),
     ("벡터DB 재구축", [os.path.join("data_pipeline", "rebuild_vector_index.py")]),
     ("레빗 패밀리 목록 갱신", [os.path.join("data_pipeline", "family_index.py")]),
 ]
