@@ -1094,7 +1094,16 @@ def get_ai_response(
     file_context = search_bim_files(search_query)
     if file_delivery.wants_model_files(search_query):
         try:
-            models = file_delivery.search_model_files(get_cached_sheet_records(), extract_keywords_fast_local(search_query))
+            # 카탈로그(get_cached_sheet_records)에는 당사 산출물만 있고 .rvt가 없어서, 전체 파일 목록에서 찾는다
+            model_recs = [{"file_name": fn, "server_path": fp, "rel_path": fp}
+                          for fn, fp in _get_fast_file_path_map().items()
+                          if os.path.splitext(fn)[1].lower() in file_delivery.MODEL_EXTS]
+            models = file_delivery.search_model_files(model_recs, extract_keywords_fast_local(search_query))
+            for m in models:
+                try:
+                    m["size_mb"] = round(os.path.getsize(m["server_path"]) / (1024 * 1024), 1)
+                except OSError:
+                    pass
             file_context = "{0}\n\n{1}".format(file_delivery.format_model_results(models), file_context)
         except Exception as e:
             print("[모델 파일 검색 생략]:", str(e)[:200])
