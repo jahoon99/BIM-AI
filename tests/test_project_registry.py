@@ -40,6 +40,14 @@ class RegistryTest(unittest.TestCase):
     def test_template_folders_skipped(self):
         self.assertEqual(len(self.reg), 5)
 
+    def test_excluded_folder_dropped(self):
+        data = pr.build_registry(ROOT, {"78_SKEP_오류DC": {"exclude": True}}, listdir=_ld, isdir=_isdir)
+        reg = pr.Registry(data)
+        self.assertEqual(len(reg), 4)
+        self.assertEqual(reg.match_text("오류DC 검토"), [])
+        self.assertTrue(reg.is_excluded("R\\BF-2026\\78_SKEP_오류DC\\06 작성자료\\검토리스트.xlsx"))
+        self.assertFalse(reg.is_excluded("R/BF-2026/04_SKEP_키움 파이낸스 스퀘어/06 작성자료/a.xlsx"))
+
     def test_generic_words_are_not_aliases(self):
         p = next(p for p in self.reg.projects if p["folder"].startswith("95_"))
         self.assertNotIn("구조", p["aliases"])

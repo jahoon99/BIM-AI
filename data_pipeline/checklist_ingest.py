@@ -309,6 +309,8 @@ def collect(file_rows, registry):
     """file_rows: [(경로, mtime, {'items','findings'})] -> (항목 목록, 지적 목록). 최신 파일 값이 남는다."""
     items, findings = OrderedDict(), OrderedDict()
     for path, mtime, parsed in sorted(file_rows, key=lambda x: x[1]):
+        if registry is not None and registry.is_excluded(path):
+            continue  # 현장 목록에서 뺀 폴더
         proj = registry.from_path(path) if registry is not None else None
         pname = proj["name"] if proj else os.path.basename(os.path.dirname(path))
         use = (proj or {}).get("use_type", "")
