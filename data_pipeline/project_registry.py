@@ -142,10 +142,12 @@ def make_aliases(name, exclude=()):
 
 
 def build_registry(project_root, overrides=None, listdir=os.listdir, isdir=os.path.isdir):
-    """overrides: {폴더명: {name, use_type, aliases}, "_exclude_aliases": [...], "_use_keywords": {용도: [...]}}"""
+    """overrides: {폴더명: {name, use_type, aliases, exclude}, "_exclude_aliases": [...], "_use_keywords": {용도: [...]}}
+    exclude: true 인 폴더는 현장 목록에서 빼고, 그 안의 검토리스트·체크리스트도 모으지 않는다."""
     overrides = overrides or {}
     exclude = overrides.get("_exclude_aliases") or []
     use_res = _compile_use(overrides.get("_use_keywords"))
+    excluded = []
     projects = []
     for year in sorted(listdir(project_root)):
         if not YEAR_DIR_RE.match(year):
@@ -160,6 +162,9 @@ def build_registry(project_root, overrides=None, listdir=os.listdir, isdir=os.pa
             if not name:
                 continue
             ov = overrides.get(d) or overrides.get(name) or {}
+            if ov.get("exclude"):
+                excluded.append(d)
+                continue
             entry = {
                 "key": "{0}/{1}".format(year, d),
                 "year": year,
@@ -170,7 +175,8 @@ def build_registry(project_root, overrides=None, listdir=os.listdir, isdir=os.pa
                 "aliases": list(dict.fromkeys((ov.get("aliases") or []) + make_aliases(name, exclude))),
             }
             projects.append(entry)
-    return {"built_at": time.strftime("%Y-%m-%d %H:%M"), "project_root": project_root, "projects": projects}
+    return {"built_at": time.strftime("%Y-%m-%d %H:%M"), "project_root": project_root, "projects": projects,
+            "excluded": excluded}
 
 
 class Registry:
@@ -179,6 +185,7 @@ class Registry:
     def __init__(self, data):
         self.projects = list((data or {}).get("projects") or [])
         self._by_folder = {p["folder"]: p for p in self.projects}
+        self._excluded = set((data or {}).get("excluded") or [])
         alias_map = {}
         for p in self.projects:
             for a in p.get("aliases") or []:
@@ -200,6 +207,12 @@ class Registry:
                 if p:
                     return p
         return None
+
+    def is_excluded(self, path):
+        """현장 목록에서 뺀 폴더(overrides의 exclude) 아래 경로인지."""
+        parts = re.split(r"[\\/]+", path or "")
+        return any(YEAR_DIR_RE.match(part) and i + 1 < len(parts) and parts[i + 1] in self._excluded
+                   for i, part in enumerate(parts[:-1]))
 
     def match_text(self, text):
         """문장(파일명, 질문)에 나온 별칭으로 프로젝트들을 찾는다."""
