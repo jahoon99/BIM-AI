@@ -10,7 +10,7 @@
     python data_pipeline/rebuild_vector_index.py --dry-run  # 조각 수만 계산
     python data_pipeline/rebuild_vector_index.py --reviews-only  # 검토리스트 사례만 채우기
 
-검토리스트 사례는 먼저 python data_pipeline/review_list_ingest.py 로 모아 둔다.
+검토리스트 사례는 먼저 python data_pipeline/review_list_ingest.py, 체크리스트는 data_pipeline/checklist_ingest.py 로 모아 둔다.
 """
 import os
 import sys
@@ -28,6 +28,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from data_pipeline import hybrid_server_sync as sync
 from data_pipeline import vector_store
 from data_pipeline import review_list_ingest
+from data_pipeline import checklist_ingest
 from data_pipeline import project_registry
 
 
@@ -136,10 +137,15 @@ def main():
     review_ids = set()
     if not stopped:
         items = review_list_ingest.load_items(sync.SYSTEM_INDEX_DIR)
-        r_ids, r_docs, r_metas = review_list_ingest.review_chunks(
-            items, rel_root=project_registry.project_root_from_storage(sync.SERVER_STORAGE_PATH))
-        review_ids = set(r_ids)
+        proj_root = project_registry.project_root_from_storage(sync.SERVER_STORAGE_PATH)
+        r_ids, r_docs, r_metas = review_list_ingest.review_chunks(items, rel_root=proj_root)
         print("[재구축] 검토리스트 사례 {0}건 → 조각 {1}개".format(len(items), len(r_ids)), flush=True)
+        # 체크리스트(디지털목업·설계검토 품질·BuilderHub-Q)는 checklist_ingest.py가 모아 둔 checklist_items.json
+        c_items, c_finds = checklist_ingest.load(sync.SYSTEM_INDEX_DIR)
+        c_ids, c_docs, c_metas = checklist_ingest.checklist_chunks(c_items, c_finds, rel_root=proj_root)
+        print("[재구축] 체크리스트 항목 {0}개·지적 {1}건 → 조각 {2}개".format(len(c_items), len(c_finds), len(c_ids)), flush=True)
+        r_ids, r_docs, r_metas = r_ids + c_ids, r_docs + c_docs, r_metas + c_metas
+        review_ids = set(r_ids)
         totals["chunks"] += len(r_ids)
         if r_ids and not args.dry_run:
             for i in range(0, len(r_ids), 200):
