@@ -32,6 +32,7 @@ SHEET_EXTS = ("xlsx", "xlsm", "xls", "csv")
 REVIEW_QUERY_RE = re.compile(r"사례|지적|오류|누락|상이|불일치|간섭|검토\s*리스트|이슈|문제|실수|자주|주의|체크|확인해야|봐야", re.IGNORECASE)
 REVIEW_BOOST = 1.5
 REVIEW_PENALTY = 0.6
+REVIEW_MAX_SHARE = 0.6  # 검토사례가 결과를 다 채우지 않게: 상위 결과 중 최대 60%(8개 중 4개)
 USE_TYPE_BOOST = 1.5  # 질문에 용도(데이터센터, 공동주택...)가 나오면 그 용도 자료를 앞으로
 
 
@@ -248,10 +249,15 @@ class HybridSearcher:
         ordered = head + ranked[RERANK_CANDIDATES:]
 
         out, per_doc = [], Counter()
+        review_cap = max(1, int(top_k * REVIEW_MAX_SHARE))
+        n_review = 0
         for i, sc in ordered:
             meta = idx.metas[i] or {}
             fname = meta.get("file_name", "")
             if is_review_chunk(meta):
+                if n_review >= review_cap:
+                    continue
+                n_review += 1
                 fname = "{0}#{1}".format(fname, meta.get("location", ""))  # 검토사례는 조각 하나가 사례 하나
             # 양식을 찾는 질문은 여러 파일을 보여주는 게 낫다: 파일당 1조각
             if per_doc[fname] >= (1 if form_query else PER_DOC_LIMIT):
