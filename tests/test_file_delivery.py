@@ -66,6 +66,35 @@ class ModelSearchTest(unittest.TestCase):
         self.assertIn("찾지", fd.format_model_results([]) + "찾지")
 
 
+class ModelDisciplineTest(unittest.TestCase):
+    KIWOOM = [{"file_name": n, "server_path": "p/" + n} for n in (
+        "A_SK에코플랜트_키움 파이낸스스퀘어.rvt", "S_SK에코플랜트_키움 파이낸스스퀘어.rvt",
+        "C_SK에코플랜트_키움 파이낸스스퀘어.rvt", "C_SK에코플랜트_키움 파이낸스스퀘어_부대토목.rvt",
+        "BF_SM_프로젝트 패밀리 (2024).rvt")]
+
+    def test_discipline_from_name(self):
+        self.assertEqual(fd.model_discipline("A_SK에코플랜트_키움 파이낸스스퀘어.rvt"), "건축")
+        self.assertEqual(fd.model_discipline("S_SK에코플랜트_키움 파이낸스스퀘어.rvt"), "구조")
+        self.assertEqual(fd.model_discipline("C_SK에코플랜트_키움 파이낸스스퀘어.rvt"), "토목")
+        self.assertEqual(fd.model_discipline("C_SK에코플랜트_키움 파이낸스스퀘어_부대토목.rvt"), "부대토목")
+        self.assertEqual(fd.model_discipline("재료 라이브러리(2024).rvt"), "")
+
+    def test_all_four_for_project(self):
+        got = [r["file_name"] for r in fd.search_model_files(self.KIWOOM, ["키움", "레빗", "파일"])]
+        self.assertEqual(len(got), 4)
+        self.assertNotIn("BF_SM_프로젝트 패밀리 (2024).rvt", got)
+
+    def test_discipline_ranks_first(self):
+        got = fd.search_model_files(self.KIWOOM, ["키움", "구조", "모델"])
+        self.assertEqual(got[0]["file_name"], "S_SK에코플랜트_키움 파이낸스스퀘어.rvt")
+        got = fd.search_model_files(self.KIWOOM, ["키움", "부대토목"])
+        self.assertEqual(got[0]["file_name"], "C_SK에코플랜트_키움 파이낸스스퀘어_부대토목.rvt")
+
+    def test_format_shows_discipline(self):
+        txt = fd.format_model_results(fd.search_model_files(self.KIWOOM, ["키움", "구조"]))
+        self.assertIn("공종: 구조", txt)
+
+
 class ResolveAndPlanTest(unittest.TestCase):
     def test_resolve_prefers_context_paths_and_tagged_names(self):
         ctx = "- 파일명: x | 사내서버 경로: {0}\\01_프로젝트_산출물\\[금호건설_공동주택_일반공법] 금호건설_59C.pdf\n".format(NAS)
