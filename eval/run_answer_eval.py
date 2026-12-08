@@ -3,7 +3,8 @@
 답변 형식과 출처 표시를 자동 점검하고, 사람이(또는 Claude가) 정확도를 채점할 수 있게 답변과 검색 근거를 저장한다.
 
 자동 점검 항목
-- sections: 답변에 '■ 1'~'■ 4' 섹션이 모두 있는지
+- sections: 답변에 '■ 1'~'■ 4' 섹션이 모두 있는지 (상세 답변만. --style slack이면 글자 수 chars를 본다)
+- attach: --style slack에서 답변 끝 '[[첨부]]' 줄로 고른 파일명
 - citations: 답변 속 [문서명 위치] 근거 표시 목록
 - fabricated: 근거로 붙였는데 실제 검색 결과(8개 조각)에 없는 문서 = 지어낸 출처
 - expect_rank: 정답 문서가 검색 결과 몇 번째 문서인지
@@ -12,7 +13,7 @@
 
 구글 시트·엑셀 기록은 남기지 않는다(log_history=False). 무료 API 한도를 고려해 질문 사이에 쉰다.
 
-실행:  python eval/run_answer_eval.py logs\\answer_eval_<날짜>.json [--sleep 6] [--only 1,5,24]
+실행:  python eval/run_answer_eval.py logs\\answer_eval_<날짜>.json [--sleep 6] [--only 1,5,24] [--style slack]
 """
 import argparse
 import json
@@ -99,10 +100,12 @@ def main():
     ap.add_argument("out", nargs="?", default=os.path.join("logs", "answer_eval_{0}.json".format(time.strftime("%Y%m%d_%H%M"))))
     ap.add_argument("--sleep", type=float, default=6.0, help="질문 사이 대기(초), 무료 API 분당 한도 대비")
     ap.add_argument("--only", default="", help="일부만: 1부터 센 번호, 쉼표 구분")
+    ap.add_argument("--style", default="detail", choices=["detail", "slack"], help="slack: 슬랙용 짧은 답변으로 평가")
     ap.add_argument("--questions", default=os.path.join("eval", "answer_questions.json"))
     args = ap.parse_args()
 
     from backend import bim_agent as A
+    from backend import file_delivery
 
     with open(args.questions, encoding="utf-8") as f:
         items = json.load(f)
@@ -120,7 +123,8 @@ def main():
         for attempt in range(3):
             try:
                 answer, ctx, fctx = A.get_ai_response(it["q"], chat_history=it.get("history"),
-                                                      return_context=True, log_history=False)
+                                                      return_context=True, log_history=False,
+                                                      answer_style=args.style)
                 err = ""
                 break
             except Exception as e:
@@ -132,14 +136,18 @@ def main():
         row = {"no": n, "q": it["q"], "type": it.get("type", ""), "expect": it.get("expect"),
                "expect_ext": it.get("expect_ext"),
                "sec": round(dt, 1), "error": err, "retrieved": docs}
+        attach = []
+        if args.style == "slack":
+            answer, attach = file_delivery.split_attachment_line(answer)
         row.update(check(it, answer, docs, listed_files(fctx)) if answer else {})
+        row["attach"] = attach
         row["answer"] = answer
         row["context"] = ctx
         row["file_context"] = fctx[:3000]
         rows.append(row)
-        print("{0:>2}. {1:5.1f}s rank={2} cited={3} fab={4} sec={5} {6}".format(
+        print("{0:>2}. {1:5.1f}s rank={2} cited={3} fab={4} sec={5} chars={6} attach={7} {8}".format(
             n, dt, row.get("expect_rank") or "-", "Y" if row.get("expect_cited") else "N",
-            len(row.get("fabricated") or []), row.get("sections", 0), it["q"][:40]))
+            len(row.get("fabricated") or []), row.get("sections", 0), row.get("chars", 0), len(attach), it["q"][:40]))
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump({"rows": rows}, f, ensure_ascii=False, indent=1)
         if n < len(items):
@@ -158,6 +166,9 @@ def main():
         "negative_says_missing": "{0}/{1}".format(
             sum(r["says_missing"] for r in ok if r["type"] == "없음"), sum(r["type"] == "없음" for r in ok)),
         "view_template_says_missing": [r["says_missing"] for r in ok if "뷰 템플릿" in r["q"]],
+        "avg_chars": round(sum(r["chars"] for r in ok) / max(1, len(ok))),
+        "max_chars": max([r["chars"] for r in ok] or [0]),
+        "with_attach": sum(bool(r.get("attach")) for r in ok),
         "avg_sec": round(sum(r["sec"] for r in ok) / max(1, len(ok)), 1),
     }
     print(json.dumps(summary, ensure_ascii=False))
