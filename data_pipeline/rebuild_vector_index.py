@@ -8,6 +8,9 @@
 사용법:
     python data_pipeline/rebuild_vector_index.py          # 이어서 채우기(기본)
     python data_pipeline/rebuild_vector_index.py --dry-run  # 조각 수만 계산
+    python data_pipeline/rebuild_vector_index.py --reviews-only  # 검토리스트 사례만 채우기
+
+검토리스트 사례는 먼저 python data_pipeline/review_list_ingest.py 로 모아 둔다.
 """
 import os
 import sys
@@ -24,6 +27,8 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from data_pipeline import hybrid_server_sync as sync
 from data_pipeline import vector_store
+from data_pipeline import review_list_ingest
+from data_pipeline import project_registry
 
 
 def load_manifest():
@@ -66,6 +71,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="임베딩 없이 조각 수만 계산")
     ap.add_argument("--no-publish", action="store_true", help="다 채운 뒤 사내 서버에 원본을 저장하지 않음")
+    ap.add_argument("--reviews-only", action="store_true", help="아카이브 문서는 건너뛰고 검토리스트 사례만 채움")
     args = ap.parse_args()
 
     if not sync.IS_SERVER_ACCESSIBLE:
@@ -82,9 +88,14 @@ def main():
     embeddings = None if args.dry_run else vector_store.make_embeddings(sync.GOOGLE_API_KEY)
 
     t0 = time.time()
-    totals = {"files": 0, "chunks": 0, "embedded": 0, "skipped": 0, "no_text": 0, "new_files": 0}
+    totals = {"files": 0, "chunks": 0, "embedded": 0, "skipped": 0, "no_text": 0, "new_files": 0, "relabeled": 0}
     seen_paths = set()
     stopped = False
+    # 현장 별칭 목록을 새로 읽어 문서마다 현장·용도 꼬리표를 붙인다
+    project_registry.load_registry(sync.SYSTEM_INDEX_DIR, ttl=0)
+    if args.reviews_only:
+        files = []
+        seen_paths = None  # 아카이브 조각 정리는 하지 않음
     for idx, (full_path, fname, rel_path, rel_folder, size_mb, mtime_str) in enumerate(files, 1):
         seen_paths.add(full_path)
         entry = manifest.get(full_path) or {}
@@ -115,22 +126,49 @@ def main():
         stats = vector_store.upsert_chunks(col, embeddings, ids, docs, metas)
         totals["embedded"] += stats["embedded"]
         totals["skipped"] += stats["skipped"]
+        totals["relabeled"] += stats.get("relabeled", 0)
         if stats["stopped"]:
             stopped = True
             print("[일시 중지] 임베딩 한도 또는 키 문제로 멈췄습니다. 같은 명령을 다시 실행하면 이어서 채웁니다.")
             break
 
+    # 검토리스트 사례 (review_list_ingest.py가 모아 둔 00_시스템인덱스/review_items.json)
+    review_ids = set()
+    if not stopped:
+        items = review_list_ingest.load_items(sync.SYSTEM_INDEX_DIR)
+        r_ids, r_docs, r_metas = review_list_ingest.review_chunks(
+            items, rel_root=project_registry.project_root_from_storage(sync.SERVER_STORAGE_PATH))
+        review_ids = set(r_ids)
+        print("[재구축] 검토리스트 사례 {0}건 → 조각 {1}개".format(len(items), len(r_ids)), flush=True)
+        totals["chunks"] += len(r_ids)
+        if r_ids and not args.dry_run:
+            for i in range(0, len(r_ids), 200):
+                stats = vector_store.upsert_chunks(col, embeddings, r_ids[i:i + 200], r_docs[i:i + 200], r_metas[i:i + 200])
+                totals["embedded"] += stats["embedded"]
+                totals["skipped"] += stats["skipped"]
+                totals["relabeled"] += stats.get("relabeled", 0)
+                print("[검토사례 {0}/{1}]".format(min(i + 200, len(r_ids)), len(r_ids)), flush=True)
+                if stats["stopped"]:
+                    stopped = True
+                    break
+
     if not args.dry_run and not stopped:
-        # 서버에서 사라진(이동·삭제된) 파일의 조각 정리
         data = col.get(include=["metadatas"])
-        gone = [cid for cid, m in zip(data.get("ids", []), data.get("metadatas", []))
-                if m and m.get("drive_link") not in seen_paths]
+        gone = []
+        for cid, m in zip(data.get("ids", []), data.get("metadatas", [])):
+            if not m:
+                continue
+            if str(m.get("chunk_type", "")).startswith("검토사례"):
+                if cid not in review_ids:
+                    gone.append(cid)  # 목록에서 빠진(중복 정리·원본 삭제) 사례
+            elif seen_paths is not None and m.get("drive_link") not in seen_paths:
+                gone.append(cid)  # 서버에서 사라진(이동·삭제된) 파일의 조각
         if gone:
             col.delete(ids=gone)
-            print("[정리] 서버에 없는 파일의 조각 {0}개 삭제".format(len(gone)))
+            print("[정리] 더 이상 없는 자료의 조각 {0}개 삭제".format(len(gone)))
 
     print("[재구축 결과] 문서 {files}개 / 조각 {chunks}개 / 새로 임베딩 {embedded} / 기존 유지 {skipped} / "
-          "본문 없음 {no_text} / 아직 동기화 안 된 새 파일 {new_files}".format(**totals))
+          "본문 없음 {no_text} / 아직 동기화 안 된 새 파일 {new_files} / 꼬리표만 갱신 {relabeled}".format(**totals))
     print("[재구축] 로컬 벡터DB 조각 수:", col.count(), "/ 소요 {0:.0f}초".format(time.time() - t0))
     if not args.dry_run and not stopped and not args.no_publish:
         from data_pipeline import vector_db_sync

@@ -28,6 +28,16 @@ FAMILY_QUERY_RE = re.compile(r"패밀리|family|rfa|라이브러리|레빗\s*객
 FORM_QUERY_RE = re.compile(r"양식|서식|엑셀|excel|xlsx|스프레드\s*시트", re.IGNORECASE)
 FORM_BOOST = 2.0  # 1.5로는 PC 평가에서 엑셀이 4위에 머물렀다(2026-12-06)
 SHEET_EXTS = ("xlsx", "xlsm", "xls", "csv")
+# 지난 프로젝트 검토리스트 사례(검토사례). 오류·누락·간섭처럼 '사례'를 묻는 질문이면 앞으로, 아니면 지침·보고서 뒤로
+REVIEW_QUERY_RE = re.compile(r"사례|지적|오류|누락|상이|불일치|간섭|검토\s*리스트|이슈|문제|실수|자주|주의|체크|확인해야|봐야", re.IGNORECASE)
+REVIEW_BOOST = 1.5
+REVIEW_PENALTY = 0.6
+REVIEW_MAX_SHARE = 0.6  # 검토사례가 결과를 다 채우지 않게: 상위 결과 중 최대 60%(8개 중 4개)
+USE_TYPE_BOOST = 1.5  # 질문에 용도(데이터센터, 공동주택...)가 나오면 그 용도 자료를 앞으로
+
+
+def is_review_chunk(meta):
+    return str((meta or {}).get("chunk_type", "")).startswith("검토사례")
 
 _TOKEN_RE = re.compile(r"[가-힣]+|[a-z0-9]+(?:[.\-][a-z0-9]+)*")
 
@@ -161,10 +171,12 @@ class HybridSearcher:
             self._ensure_index(col)
         RERANKER.score("warm up", ["warm up"])
 
-    def search(self, query, top_k=8, target_files=None, query_vector=None, use_dense=True):
+    def search(self, query, top_k=8, target_files=None, query_vector=None, use_dense=True, projects=None, use_types=None):
         """
         반환: [(문서조각, 메타데이터, 점수)]  (파일당 최대 3조각)
         query_vector가 없거나 의미 검색이 실패하면 키워드 검색 결과만 쓴다.
+        projects: 질문에 나온 현장 이름들. 그 현장 꼬리표가 붙은 조각만 찾는다 (하나도 없으면 전체에서).
+        use_types: 질문에 나온 용도들. 그 용도 조각의 점수를 올린다.
         """
         col = self.get_collection()
         if col is None:
@@ -174,9 +186,19 @@ class HybridSearcher:
             return []
 
         allowed = None
+        where = None
         if target_files:
             tf = set(target_files)
             allowed = {i for i, m in enumerate(idx.metas) if m and m.get("file_name") in tf}
+            where = {"file_name": {"$in": list(target_files)}}
+        if projects:
+            ps = set(projects)
+            in_proj = {i for i, m in enumerate(idx.metas) if m and m.get("project") in ps}
+            if allowed is not None:
+                in_proj &= allowed
+            if in_proj:
+                allowed = in_proj
+                where = {"project": {"$in": list(ps)}} if where is None else {"$and": [where, {"project": {"$in": list(ps)}}]}
 
         fused = defaultdict(float)
         for rank, (i, _) in enumerate(idx.search(query, allowed=allowed)):
@@ -190,8 +212,8 @@ class HybridSearcher:
         if query_vector is not None:
             try:
                 kwargs = {}
-                if target_files:
-                    kwargs["where"] = {"file_name": {"$in": list(target_files)}}
+                if where is not None:
+                    kwargs["where"] = where
                 res = col.query(query_embeddings=[query_vector], n_results=DENSE_CANDIDATES, include=[], **kwargs)
                 for rank, cid in enumerate(res.get("ids", [[]])[0]):
                     i = self._id_pos.get(cid)
@@ -205,6 +227,14 @@ class HybridSearcher:
             for i in list(fused):
                 if (idx.metas[i] or {}).get("file_ext") == "rfa":
                     fused[i] *= FAMILY_PENALTY
+        review_query = bool(REVIEW_QUERY_RE.search(query))
+        uses = set(use_types or [])
+        for i in list(fused):
+            meta = idx.metas[i] or {}
+            if is_review_chunk(meta):
+                fused[i] *= REVIEW_BOOST if review_query else REVIEW_PENALTY
+            if uses and meta.get("use_type") in uses:
+                fused[i] *= USE_TYPE_BOOST
         form_query = bool(FORM_QUERY_RE.search(query))
         if form_query:
             for i in list(fused):
@@ -219,9 +249,16 @@ class HybridSearcher:
         ordered = head + ranked[RERANK_CANDIDATES:]
 
         out, per_doc = [], Counter()
+        review_cap = max(1, int(top_k * REVIEW_MAX_SHARE))
+        n_review = 0
         for i, sc in ordered:
             meta = idx.metas[i] or {}
             fname = meta.get("file_name", "")
+            if is_review_chunk(meta):
+                if n_review >= review_cap:
+                    continue
+                n_review += 1
+                fname = "{0}#{1}".format(fname, meta.get("location", ""))  # 검토사례는 조각 하나가 사례 하나
             # 양식을 찾는 질문은 여러 파일을 보여주는 게 낫다: 파일당 1조각
             if per_doc[fname] >= (1 if form_query else PER_DOC_LIMIT):
                 continue

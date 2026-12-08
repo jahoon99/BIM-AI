@@ -62,9 +62,55 @@ def _record_path(rec):
     return rec.get("server_path") or rec.get("source_path") or rec.get("distributed_path") or rec.get("drive_link") or ""
 
 
+# 모델 파일 공종: 파일명 앞 글자(A_, S_ ...) 또는 이름 속 단어로 판단한다. 질문에 공종이 있으면 그 파일을 먼저 보여 준다.
+_DISCIPLINE_PREFIX = {"A": "건축", "S": "구조", "C": "토목", "M": "기계", "E": "전기", "F": "소방", "P": "설비", "L": "조경"}
+_DISCIPLINE_WORDS = [
+    ("부대토목", ["부대토목"]),
+    ("토목", ["토목", "civil"]),
+    ("구조", ["구조", "골조", "struct"]),
+    ("건축", ["건축", "arch"]),
+    ("기계", ["기계", "mep", "설비", "배관", "덕트"]),
+    ("전기", ["전기", "통신"]),
+    ("소방", ["소방"]),
+    ("조경", ["조경"]),
+]
+_PREFIX_RE = re.compile(r"^([A-Za-z])[_\-\s]")
+
+
+def model_discipline(fname):
+    """모델 파일명에서 공종(건축/구조/토목/부대토목/기계...)을 추정한다. 모르면 빈 문자열."""
+    base = os.path.basename(fname or "")
+    low = base.lower()
+    for label, words in _DISCIPLINE_WORDS:
+        if label == "부대토목" and any(w in low for w in words):
+            return label
+    m = _PREFIX_RE.match(base)
+    if m and m.group(1).upper() in _DISCIPLINE_PREFIX:
+        return _DISCIPLINE_PREFIX[m.group(1).upper()]
+    for label, words in _DISCIPLINE_WORDS:
+        if any(w in low for w in words):
+            return label
+    return ""
+
+
+def _query_disciplines(words):
+    out = set()
+    for w in words:
+        for label, keys in _DISCIPLINE_WORDS:
+            if any(k in w for k in keys):
+                out.add(label)
+    if "부대토목" in out and not any(w == "토목" for w in words):
+        out.discard("토목")
+    return out
+
+
 def search_model_files(records, keywords, limit=8):
     """카탈로그 기록에서 질문 키워드에 맞는 모델 원본(.rvt/.nwd/.ifc 등)을 점수순으로 고른다."""
     words = [w.lower() for w in (keywords or []) if w and w.lower() not in _GENERIC_WORDS and len(w) >= 2]
+    wanted = _query_disciplines(words)
+    disc_words = {k for label, keys in _DISCIPLINE_WORDS for k in keys}
+    # 공종 단어(구조, 건축 ...)는 파일명에 없어도(S_ 접두어) 공종으로 맞히므로 일반 점수에서는 뺀다
+    words = [w for w in words if not any(k in w for k in disc_words)] or ([] if wanted else words)
     scored = []
     for rec in records or []:
         fname = rec.get("file_name") or os.path.basename(_record_path(rec))
@@ -74,7 +120,14 @@ def search_model_files(records, keywords, limit=8):
                                        rec.get("project_name", ""), rec.get("description", "")).lower()
         name_low = fname.lower()
         score = sum(3 if w in name_low else 1 for w in words if w in hay)
-        if score > 0:
+        disc = model_discipline(fname)
+        if score > 0 or (not words and wanted):
+            if wanted and disc in wanted:
+                score += 5
+            elif wanted and not words:
+                continue
+            rec = dict(rec)
+            rec.setdefault("discipline", disc)
             scored.append((score, fname, rec))
     scored.sort(key=lambda x: (-x[0], x[1]))
     return [r for _, _, r in scored[:limit]]
@@ -86,8 +139,9 @@ def format_model_results(recs):
     lines = ["[레빗·나비스웍스 모델 원본 검색 결과]"]
     for r in recs:
         fname = r.get("file_name") or os.path.basename(_record_path(r))
-        lines.append("- 파일명: {0} | 프로젝트: {1} | 용량: {2}MB | 사내서버 경로: {3}".format(
-            fname, r.get("project_name", "공통"), r.get("size_mb", "?"), _record_path(r)))
+        lines.append("- 파일명: {0} | 공종: {1} | 프로젝트: {2} | 용량: {3}MB | 사내서버 경로: {4}".format(
+            fname, r.get("discipline") or model_discipline(fname) or "-", r.get("project_name", "공통"),
+            r.get("size_mb", "?"), _record_path(r)))
     return "\n".join(lines)
 
 
